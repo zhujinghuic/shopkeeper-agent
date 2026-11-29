@@ -321,7 +321,8 @@ python -m app.mcp_server        # stdio 传输，由宿主拉起
 
 - **走的是同一条链路**：`ask_data` 内部仍是 `QueryService → LangGraph`，改写、澄清、SQL 安全白名单、审计落库全部照常生效，外部调用同样只能执行单条只读 SELECT。
 - **返回结构化状态**，而不是抛异常：`ok` / `empty` / `clarify`（需要补充口径）/ `rejected`（超出只读范围）/ `error`。调用方据此决定是补充后重问，还是直接放弃。
-- **日志必须走 stderr**：stdio 模式用 stdout 传输 JSON-RPC，`app/core/log.py` 通过 `MCP_STDIO` 环境变量把日志切到 stderr，`mcp_server.py` 在导入业务模块前设置，避免第一条日志打断协议。
+- **日志必须走 stderr**：stdio 模式用 stdout 传输 JSON-RPC，`app/core/log.py` 通过 `MCP_STDIO` 环境变量把日志切到 stderr，`app/mcp_server/__main__.py` 在导入业务模块前设置，避免第一条日志打断协议。同目录的 `__init__.py` 因此必须保持为空壳，它比 `__main__.py` 先执行，一旦在里面 import 业务模块，环境变量就来不及生效。
+- **协议层单独成一个包**：`app/mcp_server/` 下只有 `__main__.py`（入口）和 `tools.py`（工具定义），业务逻辑全部复用 `app.services`，不放任何 SQL 或仓储实现。
 
 <a id="community"></a>
 

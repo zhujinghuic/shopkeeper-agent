@@ -21,7 +21,7 @@ os.environ.setdefault("MCP_STDIO", "1")
 # reconfigure 改的是同一个流对象，loguru 在导入时绑定的 sink 也会跟着生效。
 sys.stderr.reconfigure(encoding="utf-8")
 
-from app.mcp_tools import server  # noqa: E402  依赖上面的环境变量先就位
+from app.mcp_server.tools import server  # noqa: E402  依赖上面的环境变量先就位
 
 
 def main() -> None:
