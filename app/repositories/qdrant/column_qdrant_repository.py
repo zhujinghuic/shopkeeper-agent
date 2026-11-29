@@ -24,14 +24,36 @@ class ColumnQdrantRepository:
         self.client = client
 
     async def ensure_collection(self):
-        """确保字段向量集合存在，并按配置中的维度初始化"""
+        """确保字段向量集合存在，并按配置中的维度初始化
+
+        当前全量构建走 recreate_collection()，这里留给后续的增量同步场景：
+        只想往已有集合里补点、不想清空重建时用这个。
+        """
         if not await self.client.collection_exists(self.collection_name):
-            await self.client.create_collection(
-                collection_name=self.collection_name,
-                vectors_config=VectorParams(
-                    size=app_config.qdrant.embedding_size, distance=Distance.COSINE
-                ),
-            )
+            await self.create_collection()
+
+    async def create_collection(self):
+        """按配置维度新建字段向量集合"""
+        await self.client.create_collection(
+            collection_name=self.collection_name,
+            vectors_config=VectorParams(
+                size=app_config.qdrant.embedding_size, distance=Distance.COSINE
+            ),
+        )
+
+    async def recreate_collection(self):
+        """删掉旧集合并重建，供全量构建使用
+
+        build 的语义是"配置即真相"：yaml 里删掉的字段、改坏的描述，都必须让
+        旧向量一起消失。只靠 upsert 做不到这点，向量会越积越多。
+        98 个点的规模重建只要几百毫秒，比维护增量同步状态便宜太多。
+
+        调用时机很关键：必须等 embedding 全部算完再调，否则计算中途失败
+        会留下一个空集合，问数链路的字段召回直接失效。
+        """
+        if await self.client.collection_exists(self.collection_name):
+            await self.client.delete_collection(self.collection_name)
+        await self.create_collection()
 
     async def upsert(
         self,

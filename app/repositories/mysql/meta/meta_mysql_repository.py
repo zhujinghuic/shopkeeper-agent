@@ -9,7 +9,7 @@ Repository 自身只关心“如何写入”，而“哪些写操作要放在同
 """
 
 from sqlalchemy import String as SAString
-from sqlalchemy import cast, or_, select
+from sqlalchemy import cast, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.entities.column_info import ColumnInfo
@@ -17,6 +17,7 @@ from app.entities.column_metric import ColumnMetric
 from app.entities.metric_info import MetricInfo
 from app.entities.table_info import TableInfo
 from app.models.column_info import ColumnInfoMySQL
+from app.models.column_metric import ColumnMetricMySQL
 from app.models.metric_info import MetricInfoMySQL
 from app.models.table_info import TableInfoMySQL
 from app.repositories.mysql.meta.mappers.column_info_mapper import ColumnInfoMapper
@@ -31,26 +32,35 @@ class MetaMySQLRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
 
-    def save_table_infos(self, table_infos: list[TableInfo]):
-        """批量保存表元数据。输入仍然是业务实体，而不是 ORM 模型"""
+    # 下面四个 replace_* 都是"清空重写"而不是 upsert：
+    # yaml 是元数据的唯一真相，只有整表替换才能让"删掉的表/字段"从库里消失。
+    # upsert 只能新增和更新，删不掉东西，配置和库会慢慢漂移。
+    # 全过程在 service 层的事务里，中途失败整体回滚，旧数据完好。
+
+    async def replace_table_infos(self, table_infos: list[TableInfo]):
+        """整表替换表元数据"""
+        await self.session.execute(delete(TableInfoMySQL))
         self.session.add_all(
             [TableInfoMapper.to_model(table_info) for table_info in table_infos]
         )
 
-    def save_column_infos(self, column_infos: list[ColumnInfo]):
-        """批量保存字段元数据。实体到模型的转换统一通过 Mapper 完成"""
+    async def replace_column_infos(self, column_infos: list[ColumnInfo]):
+        """整表替换字段元数据。实体到模型的转换统一通过 Mapper 完成"""
+        await self.session.execute(delete(ColumnInfoMySQL))
         self.session.add_all(
             [ColumnInfoMapper.to_model(column_info) for column_info in column_infos]
         )
 
-    def save_metric_infos(self, metric_infos: list[MetricInfo]):
-        """批量保存指标元数据。指标本身和字段关联关系分开写入"""
+    async def replace_metric_infos(self, metric_infos: list[MetricInfo]):
+        """整表替换指标元数据"""
+        await self.session.execute(delete(MetricInfoMySQL))
         self.session.add_all(
             [MetricInfoMapper.to_model(metric_info) for metric_info in metric_infos]
         )
 
-    def save_column_metrics(self, column_metrics: list[ColumnMetric]):
-        """批量保存字段与指标的关联关系"""
+    async def replace_column_metrics(self, column_metrics: list[ColumnMetric]):
+        """整表替换字段与指标的关联关系"""
+        await self.session.execute(delete(ColumnMetricMySQL))
         self.session.add_all(
             [
                 ColumnMetricMapper.to_model(column_metric)

@@ -23,16 +23,29 @@ class MetricQdrantRepository:
         self.client = client
 
     async def ensure_collection(self):
-        """确保指标向量集合存在，并按当前 Embedding 维度初始化"""
+        """确保指标向量集合存在，并按当前 Embedding 维度初始化
+
+        当前全量构建走 recreate_collection()，这里留给后续的增量同步场景。
+        """
         if not await self.client.collection_exists(self.collection_name):
-            await self.client.create_collection(
-                collection_name=self.collection_name,
-                vectors_config=VectorParams(
-                    # 向量维度必须和 Embedding 模型输出一致，否则写入时会失败
-                    size=app_config.qdrant.embedding_size,
-                    distance=Distance.COSINE,
-                ),
-            )
+            await self.create_collection()
+
+    async def create_collection(self):
+        """按当前 Embedding 维度新建指标向量集合"""
+        await self.client.create_collection(
+            collection_name=self.collection_name,
+            vectors_config=VectorParams(
+                # 向量维度必须和 Embedding 模型输出一致，否则写入时会失败
+                size=app_config.qdrant.embedding_size,
+                distance=Distance.COSINE,
+            ),
+        )
+
+    async def recreate_collection(self):
+        """删掉旧集合并重建，和字段向量保持同一套全量构建语义"""
+        if await self.client.collection_exists(self.collection_name):
+            await self.client.delete_collection(self.collection_name)
+        await self.create_collection()
 
     async def upsert(
         self,

@@ -150,7 +150,7 @@ shopkeeper-agent/
 │   ├── scripts/          # 元数据知识库构建脚本
 │   └── services/         # 元数据构建服务和问数查询服务
 ├── conf/                 # app_config.yaml、meta_config.yaml
-├── docker/               # Docker Compose、MySQL 初始化 SQL、ES 插件、Embedding 挂载目录
+├── docker/               # Docker Compose、MySQL 初始化 SQL（shop/dw/meta/chat）、ES 插件、Embedding 目录
 ├── frontend/             # React + Vite + Tailwind CSS 前端项目
 ├── prompts/              # SQL 生成、修正、过滤等 Prompt 模板
 ├── main.py               # FastAPI 应用入口
@@ -232,9 +232,28 @@ docker compose -f docker/docker-compose.yaml up -d
 | Qdrant        | `6333` |
 | Embedding     | `8081` |
 
-> `docker/mysql/meta.sql` 和 `docker/mysql/dw.sql` 会在 MySQL 容器首次启动时自动初始化元数据库和教学数仓。
+> `docker/mysql/*.sql` 会在 MySQL 容器**首次启动**时按文件名顺序自动执行，一次性初始化四个库：
+>
+> | 脚本 | 库 | 内容 |
+> | --- | --- | --- |
+> | `chat.sql` | `chat` | 会话与多轮记忆 |
+> | `dw.sql` | `dw` | 数仓表结构，**不写任何数据** |
+> | `meta.sql` | `meta` | 表、字段、指标元数据 |
+> | `shop.sql` | `shop` | 模拟业务库，9 张表 + 种子数据 |
+>
+> `shop` 是全链路的数据源头（115 单），`dw` 初始化完是空表，需要执行下一步的 ELT 才会有数据。
 
-### 7. 构建元数据知识库
+### 7. 初始化数仓数据
+
+`dw` 只建表结构，数仓里的维度和事实全部由 ELT 从业务库 `shop` 同步生成：
+
+```bash
+uv run python -m elt.run_etl
+```
+
+执行后 `dw` 会有 4 张维度表和 1 张事实表，与 `shop` 口径完全一致（GMV `279159.50` / 622 件 / 115 单）。这一步幂等，随时可以重跑，业务库数据变化后也只要重跑这一条命令。
+
+### 8. 构建元数据知识库
 
 ```bash
 uv run python -m app.scripts.build_meta_knowledge -c conf/meta_config.yaml
@@ -242,7 +261,9 @@ uv run python -m app.scripts.build_meta_knowledge -c conf/meta_config.yaml
 
 这一步会把表字段元数据写入 MySQL，把字段和指标向量写入 Qdrant，并把字段真实取值写入 Elasticsearch。
 
-### 8. 启动后端
+> 必须在第 7 步之后执行：`meta.column_info.examples` 和 ES 的值索引都取自 `dw` 的真实数据，数仓为空时构建出来的元数据没有示例值，前端按值召回会失效。
+
+### 9. 启动后端
 
 ```bash
 uv run fastapi dev main.py
@@ -270,7 +291,7 @@ SSE 消息类型：
 | `result`   | 最终查询结果 |
 | `error`    | 全局异常消息 |
 
-### 9. 启动前端
+### 10. 启动前端
 
 ```bash
 cd frontend
@@ -289,7 +310,7 @@ cp .env.example .env
 VITE_DEV_PROXY_TARGET=http://127.0.0.1:8000
 ```
 
-### 10. 以 MCP Server 方式接入（可选）
+### 11. 以 MCP Server 方式接入（可选）
 
 除了自带的 Web 界面，项目还可以作为 MCP Server 被别的宿主调用（Claude Desktop、Cursor 等），
 不需要另起一个 agent 服务：宿主本身提供 agent 循环，这里只提供能力。
@@ -325,6 +346,129 @@ python -m app.mcp_server        # stdio 传输，由宿主拉起
 - **返回结构化状态**，而不是抛异常：`ok` / `empty` / `clarify`（需要补充口径）/ `rejected`（超出只读范围）/ `error`。调用方据此决定是补充后重问，还是直接放弃。
 - **日志必须走 stderr**：stdio 模式用 stdout 传输 JSON-RPC，`app/core/log.py` 通过 `MCP_STDIO` 环境变量把日志切到 stderr，`app/mcp_server/__main__.py` 在导入业务模块前设置，避免第一条日志打断协议。同目录的 `__init__.py` 因此必须保持为空壳，它比 `__main__.py` 先执行，一旦在里面 import 业务模块，环境变量就来不及生效。
 - **协议层单独成一个包**：`app/mcp_server/` 下只有 `__main__.py`（入口）和 `tools.py`（工具定义），业务逻辑全部复用 `app.services`，不放任何 SQL 或仓储实现。
+
+## 🔄 数据变更与同步流程
+
+数仓的数据不是手工维护的，全部由 ELT 脚本从业务库 `shop` 生成。业务库发生变化时，按下面的顺序处理：
+
+```text
+表结构（dw DDL）→ dw 数据（elt/sql + run_etl）→ 元数据（yaml + build_meta_knowledge）
+```
+
+顺序不能颠倒：ELT 的 SQL 依赖 dw 表结构，元数据构建依赖 dw 里的真实数据。反过来做，要么 SQL 引用不存在的列，要么 yaml 描述一个不存在的字段。
+
+先看一张总表，对号入座：
+
+| 你改了什么 | 要改的文件 | 要跑的命令 |
+|---|---|---|
+| `shop` 里加了几行数据 | 不用改 | `run_etl` → `build_meta_knowledge` |
+| `shop` 加了字段，要进 dw | `dw.sql` + 对应的 `elt/sql` | `run_etl` → `gen --merge` → `check` → `build` |
+| `shop` 加了新表，要进 dw | `dw.sql` + 新增 `elt/sql` | `run_etl` → `gen --merge` → `check` → `build` |
+
+### 场景一：只是新增或修改了业务数据
+
+表结构没变，只是 `shop` 里多了订单、改了地址、加了商品。
+
+```bash
+uv run python -m elt.run_etl
+uv run python -m app.scripts.build_meta_knowledge -c conf/meta_config.yaml
+```
+
+`run_etl` 是**全量覆盖**（每张表 `DELETE` 后重新 `INSERT`），不是增量，所以重复执行结果一致，出问题也能直接重跑。转换 SQL 直接读 `shop`，按编号 `10 -> 20` 依次重算维度和事实，中间没有贴源层要额外维护。
+
+第二步重跑的原因：ES 的字段取值索引和 `meta.column_info.examples` 都是从 dw 现查的真实值。如果新数据只改了金额、没产生新的枚举值（比如没出现新的地区名），这一步可以跳过；但只要新增了 `sync: true` 字段的取值，就必须跑，否则前端按值召回搜不到新值。
+
+### 场景二：业务库给某张表加了字段
+
+假设 `shop.orders` 新增了 `channel`（订单渠道），并且希望 agent 能查它。
+
+**1. 改 dw 表结构**
+
+`docker/mysql/dw.sql` 是建库的唯一真相来源，先在该文件对应的 `CREATE TABLE` 里补上这一列，同时对本机运行中的库执行同一条 DDL：
+
+```sql
+ALTER TABLE dw.fact_order ADD COLUMN channel VARCHAR(20) NOT NULL DEFAULT '线上' AFTER order_amount;
+```
+
+> 只执行 `ALTER` 而不改 `dw.sql`，一旦 `docker compose down -v` 重建容器，列就没了，ELT 会直接因为「列不存在」失败。两处必须同步。
+
+**2. 把字段带进转换 SQL**
+
+编辑对应的 `elt/sql/*.sql`，在 `SELECT` 列表里补上 `channel`。事实表在 `20_fact_order.sql`，维度表在 `10~13`。
+
+**3. 重跑 ELT**
+
+```bash
+uv run python -m elt.run_etl
+```
+
+转换 SQL 直接读 `shop`，没有中间层要同步，改完 `SELECT` 列表直接重跑就行。
+
+**4. 补元数据**
+
+```bash
+uv run python -m app.scripts.gen_meta_config -o conf/meta_config.yaml --merge
+```
+
+`--merge` 只增不改：已有的表、字段、description、alias、sync 全部原样保留，只把 dw 里新增的字段追加进 yaml。**不要用全量覆盖**，那会把人工写好的描述冲掉。
+
+生成出来的 `role` 是猜的（`_id` 结尾判外键、金额数量类判 measure），`description` 是 `TODO 待补充：xxx` 占位，必须手工补齐：
+
+```bash
+grep -n "TODO" conf/meta_config.yaml
+```
+
+`sync` 默认 `false`，只有枚举值少、需要按值召回的业务字段（地区名、会员等级这类）才改成 `true`；金额、ID 一律保持 `false`。
+
+**5. 一致性检查，再构建**
+
+```bash
+uv run python -m app.scripts.check_meta_config -c conf/meta_config.yaml
+uv run python -m app.scripts.build_meta_knowledge -c conf/meta_config.yaml
+```
+
+`check` 会双向 diff：yaml 声明了但库里没有（报错，退出码 1）、库里有但 yaml 没声明（提示，退出码 0）。有报错就别继续构建，先修 yaml 或 DDL。
+
+### 场景三：业务库加了新表
+
+**1. 建 dw 表**：在 `docker/mysql/dw.sql` 里加 DDL，同时对运行中的库执行。
+
+**2. 新增转换脚本**：直接从 `shop` 的新表读，文件名前缀就是执行顺序，编号规则是 `10~19` 放维度、`20+` 放事实，新增直接顺延（`14_`、`21_`…）。维度表要在这里完成雪花压平（把 category / brand 名称冗余进来）和 `is_deleted` 过滤，写法照抄 `12_dim_product.sql`。
+
+**3. 依次执行**：
+
+```bash
+uv run python -m elt.run_etl 14                     # 先单独验证新脚本
+uv run python -m elt.run_etl                        # 再全量跑一次
+uv run python -m app.scripts.gen_meta_config -o conf/meta_config.yaml --merge
+grep -n "TODO" conf/meta_config.yaml                # 补 description / alias / sync
+uv run python -m app.scripts.check_meta_config -c conf/meta_config.yaml
+uv run python -m app.scripts.build_meta_knowledge -c conf/meta_config.yaml
+```
+
+新表如果要参与指标计算，`metrics` 段落必须手工写。指标口径是业务决策，脚本不生成。
+
+### 改完怎么确认生效
+
+```bash
+# 1. 元数据与数仓结构一致
+uv run python -m app.scripts.check_meta_config -c conf/meta_config.yaml
+
+# 2. 数仓与业务库口径一致（以 GMV 和订单数为例）
+```
+
+```sql
+SELECT 'shop' src, ROUND(SUM(oi.amount), 2) gmv, COUNT(DISTINCT o.order_id) orders
+FROM shop.orders o
+JOIN shop.order_items oi ON oi.order_id = o.order_id AND oi.is_deleted = 0
+WHERE o.is_deleted = 0
+UNION ALL
+SELECT 'dw', ROUND(SUM(order_amount), 2), COUNT(DISTINCT order_id) FROM dw.fact_order;
+```
+
+两行数字对得上，说明 ELT 没漏数据。最后在前端问一句涉及新字段的问题，能正确生成 SQL 就说明元数据构建生效了。
+
+**一个容易忽略的点**：如果只跑了 `run_etl` 没跑 `build_meta_knowledge`，agent 依然查不到新字段——它不知道这个字段存在，不会报错，只是静默地少用一个字段。加字段、加表之后，`build` 这一步不能省。
 
 <a id="community"></a>
 

@@ -123,7 +123,7 @@ tables:
     columns:
       - name: order_id
         role: primary_key
-        description: 订单唯一标识。
+        description: 订单唯一标识。与 product_id 组成联合主键，一个订单含多个商品时会对应多行。
         alias: [订单ID]
         sync: false
 
