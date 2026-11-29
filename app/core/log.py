@@ -4,6 +4,7 @@
 集中管理项目的日志输出行为，包括统一日志格式 注入 request_id 以及按配置输出到控制台和文件
 业务代码只需要导入这里的 logger，就可以使用同一套日志能力"""
 
+import os
 import sys
 from pathlib import Path
 
@@ -35,9 +36,11 @@ logger.remove()
 logger = logger.patch(inject_request_id)
 
 # 根据配置决定是否输出控制台日志，适合本地开发和容器标准输出采集
+# MCP 的 stdio 传输用 stdout 收发 JSON-RPC 消息，日志必须改走 stderr，否则第一条日志就会打断协议
+console_sink = sys.stderr if os.getenv("MCP_STDIO") == "1" else sys.stdout
 if app_config.logging.console.enable:
     logger.add(
-        sink=sys.stdout,
+        sink=console_sink,
         level=app_config.logging.console.level,
         format=log_format,
     )

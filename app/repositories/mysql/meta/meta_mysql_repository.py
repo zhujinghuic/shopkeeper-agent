@@ -8,7 +8,8 @@ Repository 自身只关心“如何写入”，而“哪些写操作要放在同
 问数链路运行时也会从这里读取元数据，用来把召回到的 id 补齐成完整实体
 """
 
-from sqlalchemy import select
+from sqlalchemy import String as SAString
+from sqlalchemy import cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.entities.column_info import ColumnInfo
@@ -16,6 +17,7 @@ from app.entities.column_metric import ColumnMetric
 from app.entities.metric_info import MetricInfo
 from app.entities.table_info import TableInfo
 from app.models.column_info import ColumnInfoMySQL
+from app.models.metric_info import MetricInfoMySQL
 from app.models.table_info import TableInfoMySQL
 from app.repositories.mysql.meta.mappers.column_info_mapper import ColumnInfoMapper
 from app.repositories.mysql.meta.mappers.column_metric_mapper import ColumnMetricMapper
@@ -89,3 +91,25 @@ class MetaMySQLRepository:
         )
         result = await self.session.scalars(stmt)
         return [ColumnInfoMapper.to_entity(model) for model in result.all()]
+
+    async def search_metrics(
+        self, keyword: str = "", limit: int = 20
+    ) -> list[MetricInfo]:
+        """按关键词查询指标口径：匹配编码、名称和别名
+
+        不传关键词时返回全部（封顶 limit），用于让调用方先看看有哪些指标可选。
+        别名是 JSON 列，必须 cast 成字符串才能 LIKE，否则 SQLAlchemy 会按 JSON 语义比较。
+        """
+
+        stmt = select(MetricInfoMySQL)
+        if keyword:
+            pattern = f"%{keyword}%"
+            stmt = stmt.where(
+                or_(
+                    MetricInfoMySQL.id.like(pattern),
+                    MetricInfoMySQL.name.like(pattern),
+                    cast(MetricInfoMySQL.alias, SAString).like(pattern),
+                )
+            )
+        result = await self.session.scalars(stmt.limit(limit))
+        return [MetricInfoMapper.to_entity(model) for model in result.all()]

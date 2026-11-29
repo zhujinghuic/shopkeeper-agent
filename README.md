@@ -82,6 +82,9 @@
     - 用 AST（`sqlglot`）而不是正则做校验：只允许单条 SELECT，拦截 DDL/DML、系统库（`information_schema` 等）、危险函数（`SLEEP`/`LOAD_FILE`/`INTO OUTFILE`）和白名单外的表，并强制行数上限。
     - `validate_sql` 与 `run_sql` 设两道闸门：`correct_sql` 修正后的 SQL 不会回到校验节点，所以执行前必须再校验一次。
     - 每次安全判定都落 `sql_audit`，用 `stage` 区分 `intent`（意图拒绝）/ `validate`（校验节点）/ `run`（执行前闸门）：被拦下又经 `correct_sql` 改好时，“拦下”和“放行”各留一行，能看出改之前错在哪、改之后长什么样；被拒绝的请求也留痕（`guard_rule=intent_unsupported`），因为“有人试图删改数据”比“白名单拦了一条 SELECT”更值得追。
+- **可作为 MCP Server 被外部 agent 调用**
+    - `python -m app.mcp_server` 暴露 `ask_data` 和 `get_metric` 两个工具，Claude Desktop、Cursor 这类宿主能直接调用，不用另起一个 agent 服务。
+    - 复用同一条问数链路，SQL 安全白名单和审计照常生效；返回 `ok` / `clarify` / `rejected` 等结构化状态，而不是抛出异常让调用方猜。
 - **工程化后端结构清晰**
     - 基于 `FastAPI + LangGraph + Repository + Client Manager` 组织配置、客户端、仓储层、服务层与智能体流程，便于维护和扩展。
 - **不仅有实战代码，还有完整配套教程文档**
@@ -283,6 +286,42 @@ cp .env.example .env
 ```bash
 VITE_DEV_PROXY_TARGET=http://127.0.0.1:8000
 ```
+
+### 10. 以 MCP Server 方式接入（可选）
+
+除了自带的 Web 界面，项目还可以作为 MCP Server 被别的宿主调用（Claude Desktop、Cursor 等），
+不需要另起一个 agent 服务：宿主本身提供 agent 循环，这里只提供能力。
+
+```bash
+python -m app.mcp_server        # stdio 传输，由宿主拉起
+```
+
+在宿主的 MCP 配置里加一段：
+
+```json
+{
+  "mcpServers": {
+    "shopkeeper-agent": {
+      "command": "python",
+      "args": ["-m", "app.mcp_server"],
+      "cwd": "D:/python_projs/shopkeeper-agent"
+    }
+  }
+}
+```
+
+提供两个工具：
+
+| 工具 | 作用 | 参数 |
+|---|---|---|
+| `ask_data` | 自然语言问数，返回 SQL、列名和结果行 | `question`，可选 `session_id`（多轮追问传上一轮返回值） |
+| `get_metric` | 查询指标口径 | `name` 指标名或别名，留空返回全部 |
+
+几点说明：
+
+- **走的是同一条链路**：`ask_data` 内部仍是 `QueryService → LangGraph`，改写、澄清、SQL 安全白名单、审计落库全部照常生效，外部调用同样只能执行单条只读 SELECT。
+- **返回结构化状态**，而不是抛异常：`ok` / `empty` / `clarify`（需要补充口径）/ `rejected`（超出只读范围）/ `error`。调用方据此决定是补充后重问，还是直接放弃。
+- **日志必须走 stderr**：stdio 模式用 stdout 传输 JSON-RPC，`app/core/log.py` 通过 `MCP_STDIO` 环境变量把日志切到 stderr，`mcp_server.py` 在导入业务模块前设置，避免第一条日志打断协议。
 
 <a id="community"></a>
 
