@@ -19,6 +19,12 @@ from sqlglot import exp
 # 没有显式 LIMIT 时补上的行数上限，防止一次全表扫描把服务和数据库一起拖慢
 DEFAULT_ROW_LIMIT = 500
 
+# 单表预估扫描行数上限
+# LIMIT 只截结果集，不限制扫描量：select * from fact_order 没有 where 时
+# 数据库仍然会一路扫下去，直到凑够 LIMIT 行。这里用 EXPLAIN 的 rows 估算兜住这种
+# 「合法但昂贵」的查询，阈值给得宽松一些，只拦明显不合理的全表扫描
+DEFAULT_MAX_SCAN_ROWS = 200_000
+
 # 这些库保存数据库自身的元信息，允许查询等于允许把整个库结构拖走
 # 一条合法的 SELECT 就能读它们，所以必须按库名单独拦
 FORBIDDEN_SCHEMAS = {"information_schema", "mysql", "performance_schema", "sys"}
@@ -171,6 +177,43 @@ def guard_sql(
             )
 
     return _apply_row_limit(stmt, text, row_limit)
+
+
+def guard_plan(
+    plan: list[dict],
+    sql: str,
+    max_scan_rows: int = DEFAULT_MAX_SCAN_ROWS,
+) -> GuardResult:
+    """用 EXPLAIN 的执行计划判断扫描量
+
+    MySQL 的 EXPLAIN 对每张表给一个 rows 估算，取其中最大的一张表作为判定依据。
+    这里没有把多表 rows 相乘：demo 数据量小，相乘会频繁误杀正常的多表关联；
+    真正要防的是「单表一把梭」，单表最大值已经够用。
+    """
+
+    scanned = 0
+    worst_table = ""
+    for row in plan or []:
+        if not isinstance(row, dict):
+            continue
+        rows = row.get("rows")
+        # bool 是 int 的子类，先排除，避免 True 被当成 1
+        if isinstance(rows, bool) or not isinstance(rows, (int, float)):
+            continue
+        if int(rows) > scanned:
+            scanned = int(rows)
+            worst_table = str(row.get("table") or "")
+
+    if scanned > max_scan_rows:
+        return GuardResult(
+            False,
+            sql,
+            "scan_too_large",
+            f"预计扫描 {scanned} 行（表 {worst_table or '未知'}），"
+            f"超过上限 {max_scan_rows}；请补充时间范围或过滤条件",
+        )
+
+    return GuardResult(True, sql)
 
 
 def _iter_tables(stmt):

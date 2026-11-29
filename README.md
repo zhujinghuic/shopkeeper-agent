@@ -80,6 +80,8 @@
 - **执行前的 SQL 安全白名单与审计**
     - 改写节点先判只读意图：删除、更新、建表、导出文件的请求直接拒绝，不会把「删除」降级成「查出来」返回一个执行成功的假象。
     - 用 AST（`sqlglot`）而不是正则做校验：只允许单条 SELECT，拦截 DDL/DML、系统库（`information_schema` 等）、危险函数（`SLEEP`/`LOAD_FILE`/`INTO OUTFILE`）和白名单外的表，并强制行数上限。
+    - 成本护栏：`LIMIT` 只截结果集、不限制扫描量，所以额外用 `EXPLAIN` 的 `rows` 估算兜一道，超过 20 万行就退回让 `correct_sql` 补时间范围或过滤条件。
+    - 执行超时：单条查询默认 30 秒（`SQL_TIMEOUT_SECONDS` 可覆盖），超时按普通错误返回而不是抛异常，避免 SSE 断流让前端看不到提示。
     - `validate_sql` 与 `run_sql` 设两道闸门：`correct_sql` 修正后的 SQL 不会回到校验节点，所以执行前必须再校验一次。
     - 每次安全判定都落 `sql_audit`，用 `stage` 区分 `intent`（意图拒绝）/ `validate`（校验节点）/ `run`（执行前闸门）：被拦下又经 `correct_sql` 改好时，“拦下”和“放行”各留一行，能看出改之前错在哪、改之后长什么样；被拒绝的请求也留痕（`guard_rule=intent_unsupported`），因为“有人试图删改数据”比“白名单拦了一条 SELECT”更值得追。
 - **可作为 MCP Server 被外部 agent 调用**

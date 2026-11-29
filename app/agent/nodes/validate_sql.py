@@ -15,6 +15,7 @@ from langgraph.runtime import Runtime
 from app.agent.context import DataAgentContext
 from app.agent.sql_guard import (
     allowed_tables_from_infos,
+    guard_plan,
     guard_record,
     guard_sql,
 )
@@ -52,15 +53,8 @@ async def validate_sql(state: DataAgentState, runtime: Runtime[DataAgentContext]
         dw_mysql_repository: DWMySQLRepository = runtime.context["dw_mysql_repository"]
 
         try:
-            # validate 内部使用 explain <sql>，只关心数据库能否成功解析这条 SQL
-            await dw_mysql_repository.validate(guard.sql)
-            writer({"type": "progress", "step": step, "status": "success"})
-            logger.info("SQL语法正确")
-            return {
-                "sql": guard.sql,
-                "error": None,
-                "sql_guards": [guard_record(guard, "validate")],
-            }
+            # explain 一次拿到两件事：数据库能不能解析（语法错），以及扫描量估算
+            plan = await dw_mysql_repository.explain(guard.sql)
         except Exception as e:
             # 不抛出异常中断图执行，而是把错误写入状态，供条件分支进入 correct_sql
             # 这条审计的 allowed 仍为 True：安全白名单是放行的，错在语法，由 error 表达
@@ -70,6 +64,27 @@ async def validate_sql(state: DataAgentState, runtime: Runtime[DataAgentContext]
                 "error": str(e),
                 "sql_guards": [guard_record(guard, "validate")],
             }
+
+        # 第二道：扫描量。语法正确不代表便宜，没有过滤条件的全表扫描照样能拖垮数据库。
+        # 这里让错误走 correct_sql，模型还有机会补时间范围或过滤条件，比直接失败更有用
+        cost = guard_plan(plan, guard.sql)
+        if not cost.allowed:
+            logger.warning(f"SQL 扫描量超限：{cost.reason}")
+            writer({"type": "progress", "step": step, "status": "success"})
+            return {
+                "error": f"[扫描量] {cost.reason}",
+                "sql_guards": [guard_record(cost, "validate")],
+            }
+
+        writer({"type": "progress", "step": step, "status": "success"})
+        # 只记执行计划的摘要，不打印整份计划：计划里带着完整 SQL，日志会被撑爆
+        scanned = max((int(row.get("rows") or 0) for row in plan), default=0)
+        logger.info(f"SQL语法正确，估算最大扫描行数：{scanned}")
+        return {
+            "sql": guard.sql,
+            "error": None,
+            "sql_guards": [guard_record(guard, "validate")],
+        }
 
     except Exception as e:
         logger.error(f"{step} failed: {e}")

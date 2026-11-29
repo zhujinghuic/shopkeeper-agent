@@ -7,6 +7,8 @@
 SQL 生成闭环中的数据库环境读取 SQL 校验和最终查询执行也集中放在这里
 """
 
+import asyncio
+
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,15 +49,34 @@ class DWMySQLRepository:
 
     async def validate(self, sql: str):
         """用 EXPLAIN 让数据库提前解析 SQL，发现语法 表名 字段名等错误"""
-        sql = f"explain {sql}"
-        await self.session.execute(text(sql))
+        await self.explain(sql)
 
-    async def run(self, sql: str) -> list[dict]:
+    async def explain(self, sql: str) -> list[dict]:
+        """执行 EXPLAIN 并返回执行计划
+
+        一次 EXPLAIN 同时满足两个用途：数据库解析不了就说明语法或字段有问题，
+        解析成功则拿到每张表的 rows 估算，供扫描量守卫判断这条 SQL 有多贵。
+        EXPLAIN 只做计划不扫数据，重复调用代价可以忽略。
+        """
+
+        result = await self.session.execute(text(f"explain {sql}"))
+        return [dict(row) for row in result.mappings().fetchall()]
+
+    async def run(self, sql: str, timeout_seconds: float | None = None) -> list[dict]:
         """执行最终 SQL，并把 SQLAlchemy 行对象转换成前端更易消费的字典列表
 
         DECIMAL / 日期等类型要先转成 float、str，
         否则 Decimal 既进不了 JSON 列，也无法 SSE 序列化成数字
+
+        timeout_seconds 用来兜住慢查询：超时会取消这次等待并抛 TimeoutError，
+        驱动侧随之关闭连接，不会让一条查询一直占着连接池。
+        注意它取消的是客户端等待，数据库那条语句要等自己跑完或连接断开才结束。
         """
 
-        result = await self.session.execute(text(sql))
+        query = self.session.execute(text(sql))
+        result = (
+            await asyncio.wait_for(query, timeout=timeout_seconds)
+            if timeout_seconds
+            else await query
+        )
         return rows_to_jsonable([dict(row) for row in result.mappings().fetchall()])
