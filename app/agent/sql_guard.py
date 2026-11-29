@@ -176,7 +176,7 @@ def guard_sql(
                 False, text, "forbidden_function", f"禁止调用函数 {name.upper()}"
             )
 
-    return _apply_row_limit(stmt, text, row_limit)
+    return _apply_row_limit(stmt, row_limit)
 
 
 def guard_plan(
@@ -239,11 +239,14 @@ def _function_name(func) -> str:
     return (func.sql_name() or "").lower()
 
 
-def _apply_row_limit(stmt, text: str, row_limit: int) -> GuardResult:
+def _apply_row_limit(stmt, row_limit: int) -> GuardResult:
     """保证查询有 LIMIT，且不超过上限
 
     没有 LIMIT 就补上；写了 LIMIT 但超过上限就收紧。
     LIMIT 是变量或表达式时不动它，避免把正确 SQL 改坏。
+
+    改动过 AST 之后必须重新序列化，这里统一用 pretty=True：默认输出是压成一行，
+    前端 <pre> 里几乎没法读，多行缩进只是展示差异，执行语义完全一致。
     """
 
     limit_node = stmt.args.get("limit")
@@ -251,7 +254,7 @@ def _apply_row_limit(stmt, text: str, row_limit: int) -> GuardResult:
         guarded = stmt.limit(row_limit)
         return GuardResult(
             True,
-            guarded.sql(dialect="mysql"),
+            guarded.sql(dialect="mysql", pretty=True),
             "limit_added",
             f"未指定 LIMIT，已自动限制为 {row_limit} 行",
         )
@@ -262,9 +265,11 @@ def _apply_row_limit(stmt, text: str, row_limit: int) -> GuardResult:
             guarded = stmt.limit(row_limit)
             return GuardResult(
                 True,
-                guarded.sql(dialect="mysql"),
+                guarded.sql(dialect="mysql", pretty=True),
                 "limit_capped",
                 f"LIMIT {value.this} 超过上限，已收紧为 {row_limit} 行",
             )
 
-    return GuardResult(True, text)
+    # 不需要改 AST，但同样要重新序列化：模型自己写了 LIMIT 1 这类合法上限时
+    # 走的是这一支，直接返回原文会让同一条链路里"有的 SQL 格式化、有的没有"
+    return GuardResult(True, stmt.sql(dialect="mysql", pretty=True))
