@@ -11,7 +11,7 @@ SQL 安全校验（执行白名单）
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import sqlglot
 from sqlglot import exp
@@ -24,6 +24,15 @@ DEFAULT_ROW_LIMIT = 500
 # 数据库仍然会一路扫下去，直到凑够 LIMIT 行。这里用 EXPLAIN 的 rows 估算兜住这种
 # 「合法但昂贵」的查询，阈值给得宽松一些，只拦明显不合理的全表扫描
 DEFAULT_MAX_SCAN_ROWS = 200_000
+
+# 有效扫描行数上限：Σ(rows × filtered / 100)
+# 单表 rows 看不出多表关联的代价，两张十万行的表做无索引关联，单表都没超标，
+# 中间结果却是一百亿行。这个指标比单表最大值更接近真实代价
+DEFAULT_MAX_EFFECTIVE_ROWS = 1_000_000
+
+# 可疑阈值：低于它认为「数据量小、怎么扫都不慢」，不产生告警
+# 触发软提示用它做分界，也和 join buffer 的硬拦截配合使用
+SUSPECT_ROWS = 10_000
 
 # 这些库保存数据库自身的元信息，允许查询等于允许把整个库结构拖走
 # 一条合法的 SELECT 就能读它们，所以必须按库名单独拦
@@ -56,12 +65,16 @@ class GuardResult:
 
     sql 可能和入参不同：补 LIMIT 或收紧 LIMIT 时会返回改写后的语句，
     调用方必须用 result.sql 去执行，否则改写等于没做。
+
+    warnings 是「放行但值得提一句」的提示，例如全表扫描、选择性差、
+    关联没走索引。它不影响执行，只进日志和审计记录，供后续调优或排查
     """
 
     allowed: bool
     sql: str
     rule: str = ""
     reason: str = ""
+    warnings: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         """给 state 和审计表用的扁平结构"""
@@ -70,6 +83,7 @@ class GuardResult:
             "allowed": self.allowed,
             "rule": self.rule,
             "reason": self.reason,
+            "warnings": list(self.warnings),
         }
 
 
@@ -179,41 +193,129 @@ def guard_sql(
     return _apply_row_limit(stmt, row_limit)
 
 
-def guard_plan(
-    plan: list[dict],
-    sql: str,
-    max_scan_rows: int = DEFAULT_MAX_SCAN_ROWS,
-) -> GuardResult:
-    """用 EXPLAIN 的执行计划判断扫描量
+def _normalize_plan(plan: list[dict]) -> list[dict]:
+    """把 EXPLAIN 的每一行统一成固定结构，缺字段的给默认值
 
-    MySQL 的 EXPLAIN 对每张表给一个 rows 估算，取其中最大的一张表作为判定依据。
-    这里没有把多表 rows 相乘：demo 数据量小，相乘会频繁误杀正常的多表关联；
-    真正要防的是「单表一把梭」，单表最大值已经够用。
+    MySQL 的 EXPLAIN 输出里 type / rows / filtered / Extra 都可能为空，
+    CTE 物化出来的 <derivedN> 经常连 rows 都给不出来，这里统一成 None 好判断
     """
 
-    scanned = 0
-    worst_table = ""
+    steps: list[dict] = []
     for row in plan or []:
         if not isinstance(row, dict):
             continue
         rows = row.get("rows")
         # bool 是 int 的子类，先排除，避免 True 被当成 1
         if isinstance(rows, bool) or not isinstance(rows, (int, float)):
-            continue
-        if int(rows) > scanned:
-            scanned = int(rows)
-            worst_table = str(row.get("table") or "")
+            rows = None
+        filtered = row.get("filtered")
+        if isinstance(filtered, bool) or not isinstance(filtered, (int, float)):
+            filtered = 100.0
+        steps.append(
+            {
+                "table": str(row.get("table") or ""),
+                "access": str(row.get("type") or "").upper(),
+                "rows": int(rows) if rows is not None else None,
+                "filtered": float(filtered),
+                "extra": str(row.get("Extra") or ""),
+            }
+        )
+    return steps
+
+
+def guard_plan(
+    plan: list[dict],
+    sql: str,
+    max_scan_rows: int = DEFAULT_MAX_SCAN_ROWS,
+    max_effective_rows: int = DEFAULT_MAX_EFFECTIVE_ROWS,
+    suspect_rows: int = SUSPECT_ROWS,
+) -> GuardResult:
+    """用 EXPLAIN 的执行计划判断这条 SQL 有多贵
+
+    判定分三档，依据都是 MySQL 自己能给出的估算值：
+
+    硬拦截（写 error，走 correct_sql 让模型补过滤条件）
+      1. 单表估算扫描行数超过 max_scan_rows：典型的没写 WHERE 的全表一把梭
+      2. 有效扫描行数 Σ(rows × filtered/100) 超过 max_effective_rows：
+         多表关联时单表都不超标，中间结果却可能相乘，这个值更接近真实代价
+      3. 计划里出现 Using join buffer（关联字段没索引）且扫描量已过 suspect_rows：
+         这是笛卡尔积的前兆
+
+    软提示（放行，写 warnings 进审计）
+      - 某张表 type=ALL 且行数过万：全表扫描，可能缺索引或缺过滤条件
+      - filtered 低于 10% 且行数过万：条件选择性差，走完索引还要回表筛掉九成
+      - Using temporary / Using filesort 且行数过万：结果集排序或临时表落盘
+
+    只用记录（不进 warnings）
+      - Using index：覆盖索引，是好计划，没有提示价值
+
+    CTE 物化出来的 <derivedN> 行没有 rows 估算，这类行直接跳过；
+    整份计划都拿不到行数时不拦截——没有依据的判断不如不判。
+    """
+
+    steps = [step for step in _normalize_plan(plan) if step["rows"] is not None]
+    if not steps:
+        return GuardResult(True, sql)
+
+    worst = max(steps, key=lambda step: step["rows"])
+    scanned = worst["rows"]
+    effective = int(sum(step["rows"] * step["filtered"] / 100 for step in steps))
 
     if scanned > max_scan_rows:
         return GuardResult(
             False,
             sql,
             "scan_too_large",
-            f"预计扫描 {scanned} 行（表 {worst_table or '未知'}），"
+            f"预计扫描 {scanned} 行（表 {worst['table'] or '未知'}），"
             f"超过上限 {max_scan_rows}；请补充时间范围或过滤条件",
         )
 
-    return GuardResult(True, sql)
+    if effective > max_effective_rows:
+        return GuardResult(
+            False,
+            sql,
+            "effective_rows_too_large",
+            f"多表关联的有效扫描量约 {effective} 行（上限 {max_effective_rows}），"
+            f"中间结果过大；请减少关联表或补充过滤条件",
+        )
+
+    join_buffer_tables = [
+        step["table"] for step in steps if "join buffer" in step["extra"].lower()
+    ]
+    if join_buffer_tables and scanned > suspect_rows:
+        return GuardResult(
+            False,
+            sql,
+            "join_buffer_scan",
+            f"表 {'、'.join(name or '未知' for name in join_buffer_tables)} 走了 join buffer"
+            f"（关联字段无索引），叠加 {scanned} 行的扫描量会放大成笛卡尔积；"
+            f"请检查关联条件或先补索引",
+        )
+
+    warnings: list[str] = []
+    for step in steps:
+        if step["rows"] < suspect_rows:
+            continue
+        table = step["table"] or "未知表"
+        extra = step["extra"].lower()
+        if step["access"] == "ALL":
+            warnings.append(f"{table} 全表扫描（type=ALL，约 {step['rows']} 行）")
+        if step["filtered"] < 10:
+            warnings.append(
+                f"{table} 条件选择性差（filtered={step['filtered']:.2f}%）"
+            )
+        if "using temporary" in extra or "using filesort" in extra:
+            warnings.append(f"{table} 需要临时表或文件排序（{step['extra']}）")
+        if "join buffer" in extra:
+            warnings.append(f"{table} 关联走了 join buffer，关联字段可能缺索引")
+
+    return GuardResult(
+        True,
+        sql,
+        "plan_warning" if warnings else "",
+        "；".join(warnings),
+        warnings,
+    )
 
 
 def _iter_tables(stmt):

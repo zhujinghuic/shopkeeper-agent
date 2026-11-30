@@ -45,7 +45,6 @@ embedding:
 es:
   host: localhost
   port: 9201
-  index_name: data_agent
 
 llm:
   model_name: deepseek-flash # 使用deepseek

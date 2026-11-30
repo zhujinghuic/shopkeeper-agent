@@ -12,7 +12,7 @@ import asyncio
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.serialization import rows_to_jsonable
+from app.core.serialization import rows_to_jsonable, to_jsonable
 
 
 class DWMySQLRepository:
@@ -34,7 +34,8 @@ class DWMySQLRepository:
         """抽样查询字段示例值，供元数据入库和后续检索链路复用"""
         sql = f"select distinct {column_name} from {table_name} limit {limit}"
         result = await self.session.execute(text(sql))
-        return [row[0] for row in result.fetchall()]
+        # 时间列返回 datetime、金额列返回 Decimal，都要转成基础类型才能写进 JSON 列
+        return [to_jsonable(row[0]) for row in result.fetchall()]
 
     async def get_db_info(self):
         """读取当前数仓数据库的方言和版本，供 SQL 生成提示词使用"""

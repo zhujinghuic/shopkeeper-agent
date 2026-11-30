@@ -82,6 +82,10 @@ async def run_sql(state: DataAgentState, runtime: Runtime[DataAgentContext]):
                 "sql_guards": [guard_record(cost, "run")],
             }
 
+        # 计划告警不影响执行，只在执行前的日志里留一笔，方便事后定位为什么慢
+        for warning in cost.warnings:
+            logger.warning(f"SQL 执行计划告警：{warning}")
+
         # 真实数据库访问统一封装在仓储层，节点只负责从状态取 SQL 并触发执行
         started = time.perf_counter()
         try:

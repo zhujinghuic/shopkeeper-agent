@@ -76,6 +76,11 @@ async def validate_sql(state: DataAgentState, runtime: Runtime[DataAgentContext]
                 "sql_guards": [guard_record(cost, "validate")],
             }
 
+        # 放行但计划不理想时只记告警：全表扫描、选择性差、临时表排序本身不是错误，
+        # 拦下来会让「统计全量订单」这类正常聚合查不出结果，留痕即可
+        for warning in cost.warnings:
+            logger.warning(f"SQL 执行计划告警：{warning}")
+
         writer({"type": "progress", "step": step, "status": "success"})
         # 只记执行计划的摘要，不打印整份计划：计划里带着完整 SQL，日志会被撑爆
         scanned = max((int(row.get("rows") or 0) for row in plan), default=0)
@@ -83,7 +88,8 @@ async def validate_sql(state: DataAgentState, runtime: Runtime[DataAgentContext]
         return {
             "sql": guard.sql,
             "error": None,
-            "sql_guards": [guard_record(guard, "validate")],
+            "sql_guards": [guard_record(guard, "validate")]
+            + ([guard_record(cost, "validate")] if cost.warnings else []),
         }
 
     except Exception as e:
