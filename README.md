@@ -69,8 +69,24 @@
     - `MySQL` 负责保存完整、权威的结构化元数据。
 - **支持字段、指标、取值三类信息协同召回**
     - 比单纯做表级或字段级检索更贴近真实企业分析流程。
+- **支持多轮追问：改写、记忆、澄清与会话列表**
+    - 入口先做追问改写，把「只看华东」「那去年同期呢」补成完整问题，再进入召回与生成。
+    - 问答记录落 `chat_turn` 表，回到提示词的只有结构化槽位和最近一次产出的 SQL（作为增量基线），并按 token 预算裁剪，避免上下文膨胀。
+    - 追问加列（「把商品名称、地区都展示出来」）会继承上一轮的展示列，并在上一轮 SQL 上做增量修改，而不是重写成一条只查新列的查询。
+    - 关键口径缺失时反问一句，而不是拿残缺信息硬生成 SQL。
+    - `chat_session` 表支撑左侧会话列表，刷新页面或切回历史会话都能看到原文、SQL 和结果表格，并接着追问。
 - **从检索到执行的完整可运行链路**
     - 不停留在 Prompt 设计，而是会真实生成 SQL、执行查询，并以流式方式返回结果。
+- **执行前的 SQL 安全白名单与审计**
+    - 改写节点先判只读意图：删除、更新、建表、导出文件的请求直接拒绝，不会把「删除」降级成「查出来」返回一个执行成功的假象。
+    - 用 AST（`sqlglot`）而不是正则做校验：只允许单条 SELECT，拦截 DDL/DML、系统库（`information_schema` 等）、危险函数（`SLEEP`/`LOAD_FILE`/`INTO OUTFILE`）和白名单外的表，并强制行数上限。
+    - 成本护栏：`LIMIT` 只截结果集、不限制扫描量，所以额外用 `EXPLAIN` 的 `rows` 估算兜一道，超过 20 万行就退回让 `correct_sql` 补时间范围或过滤条件。
+    - 执行超时：单条查询默认 30 秒（`SQL_TIMEOUT_SECONDS` 可覆盖），超时按普通错误返回而不是抛异常，避免 SSE 断流让前端看不到提示。
+    - `validate_sql` 与 `run_sql` 设两道闸门：`correct_sql` 修正后的 SQL 不会回到校验节点，所以执行前必须再校验一次。
+    - 每次安全判定都落 `sql_audit`，用 `stage` 区分 `intent`（意图拒绝）/ `validate`（校验节点）/ `run`（执行前闸门）：被拦下又经 `correct_sql` 改好时，“拦下”和“放行”各留一行，能看出改之前错在哪、改之后长什么样；被拒绝的请求也留痕（`guard_rule=intent_unsupported`），因为“有人试图删改数据”比“白名单拦了一条 SELECT”更值得追。
+- **可作为 MCP Server 被外部 agent 调用**
+    - `python -m app.mcp_server` 暴露 `ask_data` 和 `get_metric` 两个工具，Claude Desktop、Cursor 这类宿主能直接调用，不用另起一个 agent 服务。
+    - 复用同一条问数链路，SQL 安全白名单和审计照常生效；返回 `ok` / `clarify` / `rejected` 等结构化状态，而不是抛出异常让调用方猜。
 - **工程化后端结构清晰**
     - 基于 `FastAPI + LangGraph + Repository + Client Manager` 组织配置、客户端、仓储层、服务层与智能体流程，便于维护和扩展。
 - **不仅有实战代码，还有完整配套教程文档**
@@ -122,7 +138,8 @@
 ```text
 shopkeeper-agent/
 ├── app/
-│   ├── agent/            # LangGraph 图、状态、上下文和各类节点
+│   ├── agent/            # LangGraph 图、状态、上下文和各类节点（单链路问数）
+│   ├── analytics/        # 复杂分析链路：多步归因（可整体关闭，见 docs/analytics.md）
 │   ├── api/              # FastAPI 路由、依赖注入、生命周期和请求结构
 │   ├── clients/          # MySQL、Qdrant、Elasticsearch、Embedding 客户端管理
 │   ├── conf/             # 配置 dataclass 与配置加载工具
@@ -133,8 +150,9 @@ shopkeeper-agent/
 │   ├── repositories/     # MySQL、Qdrant、Elasticsearch 数据访问层
 │   ├── scripts/          # 元数据知识库构建脚本
 │   └── services/         # 元数据构建服务和问数查询服务
-├── conf/                 # app_config.yaml、meta_config.yaml
-├── docker/               # Docker Compose、MySQL 初始化 SQL、ES 插件、Embedding 挂载目录
+├── conf/                 # app_config.yaml、analytics.yaml、meta_config.yaml
+├── docker/               # Docker Compose、MySQL 初始化 SQL（shop/dw/meta/chat）、ES 插件、Embedding 目录
+├── elt/                  # 数仓转换脚本：sql/*.sql 按编号执行，run_etl.py 是执行器
 ├── frontend/             # React + Vite + Tailwind CSS 前端项目
 ├── prompts/              # SQL 生成、修正、过滤等 Prompt 模板
 ├── main.py               # FastAPI 应用入口
@@ -216,9 +234,29 @@ docker compose -f docker/docker-compose.yaml up -d
 | Qdrant        | `6333` |
 | Embedding     | `8081` |
 
-> `docker/mysql/meta.sql` 和 `docker/mysql/dw.sql` 会在 MySQL 容器首次启动时自动初始化元数据库和教学数仓。
+> `docker/mysql/*.sql` 会在 MySQL 容器**首次启动**时按文件名顺序自动执行，一次性初始化四个库：
+>
+> | 脚本 | 库 | 内容 |
+> | --- | --- | --- |
+> | `chat.sql` | `chat` | 会话与多轮记忆 |
+> | `dw.sql` | `dw` | 数仓表结构，**不写任何数据** |
+> | `meta.sql` | `meta` | 表、字段、指标元数据 |
+> | `shop.sql` | `shop` | 模拟业务库，25 张表 + 种子数据（500 单） |
+>
+> `shop` 是全链路的数据源头，`dw` 初始化完是 22 张空表，需要执行下一步的 ELT 才会有数据。
 
-### 7. 构建元数据知识库
+### 7. 初始化数仓数据
+
+`dw` 只建表结构，数仓里的维度和事实全部由 ELT 从业务库 `shop` 同步生成：
+
+```bash
+uv run python -m elt.run_etl
+```
+
+执行后 `dw` 会有 12 张维度表、3 张桥接表、7 张事实表，与 `shop` 口径完全一致（GMV `1178636.70` / 878 件 / 416 单）。全量覆盖、幂等，随时可重跑；日常同步直接用 `refresh` 一条命令（见「数据变更与同步」）。
+
+
+### 8. 构建元数据知识库
 
 ```bash
 uv run python -m app.scripts.build_meta_knowledge -c conf/meta_config.yaml
@@ -226,7 +264,9 @@ uv run python -m app.scripts.build_meta_knowledge -c conf/meta_config.yaml
 
 这一步会把表字段元数据写入 MySQL，把字段和指标向量写入 Qdrant，并把字段真实取值写入 Elasticsearch。
 
-### 8. 启动后端
+> 必须在第 7 步之后执行：`meta.column_info.examples` 和 ES 的值索引都取自 `dw` 的真实数据，数仓为空时构建出来的元数据没有示例值，前端按值召回会失效。
+
+### 9. 启动后端
 
 ```bash
 uv run fastapi dev main.py
@@ -254,7 +294,7 @@ SSE 消息类型：
 | `result`   | 最终查询结果 |
 | `error`    | 全局异常消息 |
 
-### 9. 启动前端
+### 10. 启动前端
 
 ```bash
 cd frontend
@@ -272,6 +312,120 @@ cp .env.example .env
 ```bash
 VITE_DEV_PROXY_TARGET=http://127.0.0.1:8000
 ```
+
+### 11. 以 MCP Server 方式接入（可选）
+
+除了自带的 Web 界面，项目还可以作为 MCP Server 被别的宿主调用（Claude Desktop、Cursor 等），
+不需要另起一个 agent 服务：宿主本身提供 agent 循环，这里只提供能力。
+
+```bash
+python -m app.mcp_server        # stdio 传输，由宿主拉起
+```
+
+在宿主的 MCP 配置里加一段：
+
+```json
+{
+  "mcpServers": {
+    "shopkeeper-agent": {
+      "command": "python",
+      "args": ["-m", "app.mcp_server"],
+      "cwd": "D:/python_projs/shopkeeper-agent"
+    }
+  }
+}
+```
+
+提供两个工具：
+
+| 工具 | 作用 | 参数 |
+|---|---|---|
+| `ask_data` | 自然语言问数，返回 SQL、列名和结果行 | `question`，可选 `session_id`（多轮追问传上一轮返回值） |
+| `get_metric` | 查询指标口径 | `name` 指标名或别名，留空返回全部 |
+
+几点说明：
+
+- **走的是同一条链路**：`ask_data` 内部仍是 `QueryService → LangGraph`，改写、澄清、SQL 安全白名单、审计落库全部照常生效，外部调用同样只能执行单条只读 SELECT。
+- **返回结构化状态**，而不是抛异常：`ok` / `empty` / `clarify`（需要补充口径）/ `rejected`（超出只读范围）/ `error`。调用方据此决定是补充后重问，还是直接放弃。
+- **日志必须走 stderr**：stdio 模式用 stdout 传输 JSON-RPC，`app/core/log.py` 通过 `MCP_STDIO` 环境变量把日志切到 stderr，`app/mcp_server/__main__.py` 在导入业务模块前设置，避免第一条日志打断协议。同目录的 `__init__.py` 因此必须保持为空壳，它比 `__main__.py` 先执行，一旦在里面 import 业务模块，环境变量就来不及生效。
+- **协议层单独成一个包**：`app/mcp_server/` 下只有 `__main__.py`（入口）和 `tools.py`（工具定义），业务逻辑全部复用 `app.services`，不放任何 SQL 或仓储实现。
+
+## 🔄 数据变更与同步
+
+数仓数据全部由 ELT 从业务库 `shop` 生成，不手工维护。业务库改完跑一条命令就够：
+
+```bash
+uv run python -m app.scripts.refresh
+```
+
+三步串行，任何一步失败立即中止（校验不过就不会去写 Qdrant/ES，索引保持上一次可用的状态）：
+
+1. **ELT**：22 个转换脚本全量覆盖，每表 `DELETE` 后重新 `INSERT`，幂等，随时可重跑；
+2. **校验**：`check_meta_config` 双向 diff，yaml 与 dw 对不上直接返回 1；
+3. **重建知识库**：字段/指标写 Qdrant，枚举取值写 ES。
+
+定时任务只挂这一条，不用带参数（配置默认读 `conf/meta_config.yaml`）。应急开关：`--etl-only` 只同步数据、`--skip-check` 跳过校验。
+
+顺序不能颠倒：dw DDL → dw 数据 → 元数据。反了要么 SQL 引用不存在的列，要么 yaml 描述不存在的字段。
+
+### 表结构变了
+
+加字段或加表，下面几处要同步改，再跑一次 `refresh`：
+
+| 位置 | 改什么 |
+|---|---|
+| `shop` | 业务库本身：`ALTER TABLE` 或建表 |
+| `docker/mysql/dw.sql` | 数仓 DDL，唯一真相来源，不同步的话重建就没了 |
+| `elt/sql/*.sql` | 转换 SQL 的 `SELECT` 带上新列。文件名前缀即执行顺序，`10~29` 维度/桥接、`30+` 事实 |
+| `conf/meta_config.yaml` | 字段的 description / alias / sync；指标口径必须手工写，脚本不生成 |
+
+元数据加一两个字段直接手工补最快：
+
+```yaml
+      - name: channel
+        role: dimension
+        description: 订单渠道，取值 线上 / 线下 / 小程序。
+        alias: [渠道, 下单渠道]
+        sync: true
+```
+
+`sync` 只给枚举值少、需要按值召回的业务字段（地区名、会员等级），金额和 ID 一律 `false`。加**新表**（十几列）时才用 `gen_meta_config --merge` 生成骨架，再 `grep TODO` 补描述——它整份重排、会冲掉注释，跑前先备份。
+
+改完重建 dw 结构（`dw.sql` 自带 `CREATE DATABASE` 和每表 `DROP`，不用再 ALTER 现网）：
+
+```bash
+docker exec -i mysql mysql -uroot -pdili123 < docker/mysql/dw.sql
+uv run python -m app.scripts.refresh
+```
+
+> `refresh` 内部会全量跑 ELT，所以不必再单独跑 `run_etl`。要单独验证一个新脚本时写完整编号（`run_etl 25`）——它是文件名子串匹配，`run_etl 2` 会把 `20~24` 全带上。
+
+### 重出 `docker/mysql/shop.sql`
+
+只有准备 `docker compose -f docker/docker-compose.yaml down -v` 重建容器之前才需要。`shop.sql` = 手写头部 + `mysqldump` 的建表与数据，只替换 dump 部分：
+
+```bash
+awk '/^\/\*!40101 SET @OLD_CHARACTER_SET_CLIENT/{exit} {print}' docker/mysql/shop.sql > /tmp/shop.sql
+docker exec mysql mysqldump -uroot -pdili123 --default-character-set=utf8mb4 \
+  --single-transaction --no-tablespaces --skip-comments --skip-add-locks \
+  --set-gtid-purged=OFF shop >> /tmp/shop.sql
+cp /tmp/shop.sql docker/mysql/shop.sql && grep -c "^CREATE TABLE" docker/mysql/shop.sql
+```
+
+切分点必须是 `SET @OLD_CHARACTER_SET_CLIENT`，切在 `DROP TABLE` 会让每重出一次就多累积一份 mysqldump 的 SET 头。另外它头部带 `USE shop`，**不要导进别的库校验**，会直接重建现网 `shop`。
+
+### 确认生效
+
+```sql
+SELECT 'shop' src, ROUND(SUM(oi.amount), 2) gmv, COUNT(DISTINCT o.order_id) orders
+FROM shop.orders o
+JOIN shop.order_items oi ON oi.order_id = o.order_id AND oi.is_deleted = 0
+WHERE o.is_deleted = 0 AND o.order_status >= 20 AND o.refund_status = 10
+UNION ALL
+SELECT 'dw', ROUND(SUM(order_amount), 2), COUNT(DISTINCT order_id) FROM dw.fact_order;
+```
+
+两行数字一致说明 ELT 没漏数据；再在前端问一句涉及新字段的问题，能正确生成 SQL 就说明元数据也生效了。
 
 <a id="community"></a>
 
@@ -320,20 +474,6 @@ git checkout main
 `main` 分支保留当前完整闭环版本。
 
 > 本项目基于尚硅谷「大模型智能体掌柜问数」项目，并在此基础上整理完善。
-
-## 🚧 能力边界
-
-这套项目主要关注智能问数的学习流程，不刻意覆盖生产治理能力，例如：
-
-- 用户登录、角色权限和数据权限控制
-- 多租户隔离
-- SQL 安全审计和执行白名单
-- 查询缓存、限流和性能治理
-- 系统化评测集与自动化回归评测
-- 监控告警、链路追踪平台和灰度发布
-- 更复杂的多轮问数记忆、追问改写和会话管理
-
-这些能力适合在基础流程跑通之后继续扩展。`shopkeeper-agent` 更适合承担一个清晰角色：先把智能问数最关键、最必要、最值得学习的工程链路讲清楚、跑起来，并为后续扩展企业级能力打基础。
 
 ## ⭐ Star History
 

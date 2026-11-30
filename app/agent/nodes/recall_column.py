@@ -12,7 +12,7 @@ from langgraph.runtime import Runtime
 
 from app.agent.context import DataAgentContext
 from app.agent.llm import llm
-from app.agent.state import DataAgentState
+from app.agent.state import DataAgentState, get_effective_query
 from app.core.log import logger
 from app.entities.column_info import ColumnInfo
 from app.prompt.prompt_loader import load_prompt
@@ -28,11 +28,23 @@ async def recall_column(state: DataAgentState, runtime: Runtime[DataAgentContext
     try:
         # state 保存图内业务中间结果：原始问题和上游抽取出的关键词
         keywords = state["keywords"]
-        query = state["query"]
+        query = get_effective_query(state)
         # context 保存外部运行时工具：向量仓储和 Embedding 客户端
         column_qdrant_repository = runtime.context["column_qdrant_repository"]
         embedding_client = runtime.context["embedding_client"]
 
+        """
+        注意：用户问：“帮我查下广东上个月的销售额”
+        jieba 的输出：["广东", "上个月", "销售", "额"]
+        大模型的输出：["省份", "时间", "销售金额"]。
+        他们的区别一个是提取“字面词汇（Keywords），一个是提取“业务概念（Schema/Column）
+
+        下面PromptTemplate 默认是HumanMessage，合理的写法应该是SystemMessage
+        prompt = ChatPromptTemplate.from_messages([
+            ("system", load_prompt("extend_keywords_for_column_recall")),
+            ("human", "用户问题：\n{query}\n\n输出："),
+        ])
+        """
         # 用 LLM 把用户问法扩展成“字段语义”列表，例如“销售总额”可扩展出“销售金额”
         prompt = PromptTemplate(
             template=load_prompt("extend_keywords_for_column_recall"),

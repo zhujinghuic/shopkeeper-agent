@@ -29,6 +29,19 @@ from app.repositories.qdrant.column_qdrant_repository import ColumnQdrantReposit
 from app.repositories.qdrant.metric_qdrant_repository import MetricQdrantRepository
 
 
+def stable_point_id(*parts: str) -> str:
+    """根据内容推导稳定的 Qdrant point id
+
+    Qdrant 的 point id 只接受 uuid 或整数。原来每次构建都用 uuid4，
+    等于每次都新建一批点，upsert 退化成"只增不覆盖"——重建三次就有三倍重复向量，
+    检索时同一字段被反复命中，把真正不同的字段挤出 limit 之外。
+
+    改用 uuid5 按内容取哈希：同一个字段、同一段文本，永远落在同一个点上，
+    重复构建只会覆盖，不会堆积。文本改了才会产生新点，这正是我们要的语义。
+    """
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "|".join(parts)))
+
+
 class MetaKnowledgeService:
     """负责串联元数据知识库构建流程的应用服务"""
 
@@ -93,21 +106,19 @@ class MetaKnowledgeService:
                 column_infos.append(column_info)
 
         async with self.meta_mysql_repository.session.begin():
-            self.meta_mysql_repository.save_table_infos(table_infos)
-            self.meta_mysql_repository.save_column_infos(column_infos)
+            await self.meta_mysql_repository.replace_table_infos(table_infos)
+            await self.meta_mysql_repository.replace_column_infos(column_infos)
 
         return column_infos
 
     async def _save_column_info_to_qdrant(self, column_infos: list[ColumnInfo]):
         """把字段元数据继续推进成可语义检索的 Qdrant 向量点"""
-        await self.column_qdrant_repository.ensure_collection()
-
         points: list[dict] = []
         for column_info in column_infos:
             # 一个字段不会只生成一个向量点，而是把名字 描述 别名都拆开建立语义入口
             points.append(
                 {
-                    "id": uuid.uuid4(),
+                    "id": stable_point_id(column_info.id, "name", column_info.name),
                     "embedding_text": column_info.name,
                     "payload": asdict(column_info),
                 }
@@ -115,7 +126,9 @@ class MetaKnowledgeService:
 
             points.append(
                 {
-                    "id": uuid.uuid4(),
+                    "id": stable_point_id(
+                        column_info.id, "description", column_info.description
+                    ),
                     "embedding_text": column_info.description,
                     "payload": asdict(column_info),
                 }
@@ -124,7 +137,7 @@ class MetaKnowledgeService:
             for alia in column_info.alias:
                 points.append(
                     {
-                        "id": uuid.uuid4(),
+                        "id": stable_point_id(column_info.id, "alias", alia),
                         "embedding_text": alia,
                         "payload": asdict(column_info),
                     }
@@ -142,6 +155,9 @@ class MetaKnowledgeService:
             )
             embeddings.extend(batch_embeddings)
 
+        # 重建集合放在 embedding 之后：算不出来就保持旧集合可用，不会留一个空壳
+        await self.column_qdrant_repository.recreate_collection()
+
         ids = [point["id"] for point in points]
         payloads = [point["payload"] for point in points]
 
@@ -151,8 +167,6 @@ class MetaKnowledgeService:
         self, meta_config: MetaConfig, column_infos: list[ColumnInfo]
     ):
         """把允许同步的字段真实取值写入 Elasticsearch 全文索引"""
-        await self.value_es_repository.ensure_index()
-
         # 不是所有字段都要同步真实值，是否同步由配置里的 sync 显式控制
         column2sync: dict[str, bool] = {}
         for table in meta_config.tables:
@@ -179,6 +193,8 @@ class MetaKnowledgeService:
                 ]
                 value_infos.extend(current_values_infos)
 
+        # 取数全部成功后才重建索引：dw 查询失败时保持旧索引可用，不至于把值召回搞挂
+        await self.value_es_repository.recreate_index()
         await self.value_es_repository.index(value_infos)
 
     async def _save_metrics_to_meta_db(
@@ -205,21 +221,20 @@ class MetaKnowledgeService:
 
         # 指标本身和字段关系要放在同一笔事务里，避免只写入其中一部分
         async with self.meta_mysql_repository.session.begin():
-            self.meta_mysql_repository.save_metric_infos(metric_infos)
-            self.meta_mysql_repository.save_column_metrics(column_metrics)
+            # 先清关联再清指标，任何一半失败都整体回滚
+            await self.meta_mysql_repository.replace_column_metrics(column_metrics)
+            await self.meta_mysql_repository.replace_metric_infos(metric_infos)
 
         return metric_infos
 
     async def _save_metrics_to_qdrant(self, metric_infos: list[MetricInfo]):
         """把指标元数据继续推进成可语义检索的 Qdrant 向量点"""
-        await self.metric_qdrant_repository.ensure_collection()
-
         points: list[dict] = []
         for metric_info in metric_infos:
             # 和字段一样，一个指标也会拆成名字 描述 别名这几类语义入口
             points.append(
                 {
-                    "id": uuid.uuid4(),
+                    "id": stable_point_id(metric_info.id, "name", metric_info.name),
                     "embedding_text": metric_info.name,
                     "payload": asdict(metric_info),
                 }
@@ -227,7 +242,9 @@ class MetaKnowledgeService:
 
             points.append(
                 {
-                    "id": uuid.uuid4(),
+                    "id": stable_point_id(
+                        metric_info.id, "description", metric_info.description
+                    ),
                     "embedding_text": metric_info.description,
                     "payload": asdict(metric_info),
                 }
@@ -236,7 +253,7 @@ class MetaKnowledgeService:
             for alia in metric_info.alias:
                 points.append(
                     {
-                        "id": uuid.uuid4(),
+                        "id": stable_point_id(metric_info.id, "alias", alia),
                         "embedding_text": alia,
                         "payload": asdict(metric_info),
                     }
@@ -257,6 +274,8 @@ class MetaKnowledgeService:
         ids = [point["id"] for point in points]
         payloads = [point["payload"] for point in points]
 
+        # 同字段向量：先算完 embedding 再重建集合，避免中途失败留下空集合
+        await self.metric_qdrant_repository.recreate_collection()
         await self.metric_qdrant_repository.upsert(ids, embeddings, payloads)
 
     async def build(self, config_path: Path):

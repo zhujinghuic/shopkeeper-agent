@@ -1,176 +1,1122 @@
+# 元数据配置 —— dw 22 张表的业务语义
+#
+# 结构和 dw 一一对应，改完先校验再同步：
+#   python -m app.scripts.check_meta_config -c conf/meta_config.yaml
+#   python -m app.scripts.build_meta_knowledge -c conf/meta_config.yaml
+#
+# 字段职责：
+#   - description 会进 Qdrant 向量，是字段语义召回的主要依据
+#   - alias 是业务口语到字段名的桥，决定「销售额」能不能命中 order_amount
+#   - sync 决定字段值要不要进 ES 全文索引，枚举值少的维度才开
+#   - 状态列一律 tinyint，description 里必须写清码值含义
+#
+# 模型构成：
+#   - 维度 12 张（商家、店铺、红包、活动、合同、地址，商品属性独立成竖表）
+#   - 桥接 3 张（客户-人群、活动-券含库存、商家-活动）
+#   - 事实 7 张：拆出订单粒度（fact_order_pay），对账再分出费用明细
+#     原因：订单级金额（优惠、运费、实付）落在明细行上会重复计数
+#   - 金额口径：事实表只含已成交且未退款的订单（order_status >= 20 且 refund_status = 10）
+#
+# 每个表头上写明了来源业务表，方便逐条对照。
+
 tables:
+  # ==========================================================
+  # 维度
+  # ==========================================================
+
+  # 来源：shop.orders.order_date 去重派生（elt/sql/13_dim_date.sql）
+  - name: dim_date
+    role: dim
+    description: 时间维度表，按自然日展开年月季度，用于任意时间粒度的趋势和同比环比。
+    columns:
+      - name: date_id
+        role: primary_key
+        description: 日期唯一标识，格式 yyyyMMdd 的整数，事实表的 date_id 与它对齐。
+        alias: [日期ID, 日期, 时间ID]
+        sync: false
+      - name: year
+        role: dimension
+        description: 年份，如 2025。
+        alias: [年, 年份]
+        sync: false
+      - name: quarter
+        role: dimension
+        description: 季度，1 到 4。
+        alias: [季度, 季]
+        sync: true
+      - name: month
+        role: dimension
+        description: 月份，1 到 12。
+        alias: [月, 月份]
+        sync: false
+      - name: day
+        role: dimension
+        description: 当月第几天，1 到 31。
+        alias: [日, 天, 号]
+        sync: false
+
+  # 来源：shop.regions
   - name: dim_region
     role: dim
-    description: 地区维度表，用于描述订单发生的地理区域信息。
+    description: 地区维度表，描述订单收货区域与大区划分，用于地域分析和区域对比。
     columns:
       - name: region_id
         role: primary_key
         description: 地区唯一标识。
         alias: [地区ID, 区域ID]
         sync: false
-
       - name: province
         role: dimension
-        description: 订单所属的省份名称。
+        description: 省份名称，如广东省。
         alias: [省份, 省, 所在省份]
         sync: true
-
       - name: region_name
         role: dimension
-        description: 订单所属的大区名称，如华东、华南等。
+        description: 大区名称，如华东、华南，用于区域汇总。
         alias: [地区, 区域, 大区]
         sync: true
-
       - name: country
         role: dimension
-        description: 地区所属国家名称。
+        description: 所属国家名称。
         alias: [国家, 国家名称]
         sync: true
 
+  # 来源：shop.customers（过滤 is_deleted；phone / email 属敏感字段，先入库，可见性交给查询权限控制）
   - name: dim_customer
     role: dim
-    description: 客户维度表，描述下单客户的基本属性。
+    description: 客户维度表，描述下单客户的基本属性，用于客户分层、新老客与联系方式查询。
     columns:
       - name: customer_id
         role: primary_key
         description: 客户唯一标识。
-        alias: [客户ID, 用户ID]
+        alias: [客户ID, 用户ID, 会员ID]
         sync: false
-
       - name: customer_name
         role: dimension
         description: 客户名称。
-        alias: [客户名称, 用户名称]
+        alias: [客户名称, 用户名称, 买家名称]
         sync: true
-
       - name: gender
         role: dimension
         description: 客户性别。
         alias: [性别]
         sync: true
-
       - name: member_level
         role: dimension
-        description: 客户会员等级。
-        alias: [会员等级, 用户等级]
+        description: 会员等级，取值青铜、白银、黄金、铂金。
+        alias: [会员等级, 用户等级, 会员级别]
+        sync: true
+      - name: phone
+        role: dimension
+        description: 客户手机号，敏感字段，按查询权限控制可见性。
+        alias: [手机号, 电话, 联系方式]
+        sync: false
+      - name: email
+        role: dimension
+        description: 客户邮箱，敏感字段，按查询权限控制可见性。
+        alias: [邮箱, 电子邮箱]
+        sync: false
+
+  # 来源：shop.customer_segments
+  - name: dim_segment
+    role: dim
+    description: 客户人群维度表，描述运营划分的人群包，如高价值客户、沉睡客户。
+    columns:
+      - name: segment_id
+        role: primary_key
+        description: 人群唯一标识。
+        alias: [人群ID, 客群ID]
+        sync: false
+      - name: segment_name
+        role: dimension
+        description: 人群名称，如高价值客户、沉睡客户、新客、活跃用户、流失客户。
+        alias: [人群, 人群名称, 客群, 客户群体]
+        sync: true
+      - name: rule_desc
+        role: dimension
+        description: 人群圈选规则的文字说明，仅供理解，不参与计算。
+        alias: [人群规则, 圈选规则]
+        sync: false
+      - name: status
+        role: dimension
+        description: 人群状态码：10 启用、20 停用。
+        alias: [人群状态]
         sync: true
 
+  # 来源：shop.customers + customer_segments（多对多，靠桥接表关联）
+  - name: dim_customer_segment
+    role: bridge
+    description: 客户与人群的桥接表，一个客户可属于多个人群，按人群统计客户数或销售额时先 join 这张表。
+    columns:
+      - name: customer_id
+        role: primary_key
+        description: 客户标识，与 dim_customer 对齐。
+        alias: [客户ID, 用户ID]
+        sync: false
+      - name: segment_id
+        role: primary_key
+        description: 人群标识，与 dim_segment 对齐。
+        alias: [人群ID, 客群ID]
+        sync: false
+      - name: join_time
+        role: dimension
+        description: 客户进入该人群的时间。
+        alias: [入群时间, 加入人群时间]
+        sync: false
+
+  # 来源：shop.products + categories + brands
   - name: dim_product
     role: dim
-    description: 商品维度表，描述商品的基本属性信息。
+    description: 商品维度表，把品类、品牌名称压平，商品自身的扩展属性不放这里（见 dim_product_attr），避免属性类型新增时改表结构。
     columns:
       - name: product_id
         role: primary_key
         description: 商品唯一标识。
         alias: [商品ID, 产品ID]
         sync: false
-
       - name: product_name
         role: dimension
         description: 商品名称。
-        alias: [商品名称, 产品名称]
+        alias: [商品名称, 产品名称, 商品]
         sync: true
-
       - name: category
         role: dimension
-        description: 商品所属品类。
-        alias: [商品类别, 品类, 分类]
+        description: 商品所属品类名称，如食品零售、家电专营。
+        alias: [商品类别, 品类, 分类, 类目]
         sync: true
-
       - name: brand
         role: dimension
         description: 商品品牌名称。
         alias: [品牌, 品牌名称]
         sync: true
+      - name: list_price
+        role: measure
+        description: 商品吊牌价（标价），与实际成交价无关。
+        alias: [标价, 吊牌价, 定价]
+        sync: false
 
-  - name: dim_date
+  # 来源：shop.product_attributes（竖表，属性类型可无限扩展，新增材质等属性无需改结构）
+  - name: dim_product_attr
     role: dim
-    description: 时间维度表，用于多时间粒度分析。
+    description: 商品属性竖表，一行一个属性键值，属性类型不固定。查某个属性要按 attr_name 过滤，如 where attr_name = '颜色'；按属性分组统计时先过滤再 join dim_product。
     columns:
-      - name: date_id
+      - name: attr_id
         role: primary_key
-        description: 日期唯一标识，格式 yyyyMMdd。
-        alias: [日期ID, 日期]
+        description: 属性行唯一标识。
+        alias: [属性ID]
         sync: false
-
-      - name: year
-        role: dimension
-        description: 年份。
-        alias: [年, 年份]
+      - name: product_id
+        role: foreign_key
+        description: 所属商品标识，关联 dim_product。
+        alias: [商品ID, 产品ID]
         sync: false
-
-      - name: quarter
+      - name: attr_name
         role: dimension
-        description: 季度。
-        alias: [季度]
+        description: 属性名，现有颜色、尺码、规格、容量、口味，后续可扩展。
+        alias: [属性名, 属性, 规格名]
+        sync: true
+      - name: attr_value
+        role: dimension
+        description: 属性值，如红色、XL、500ml。
+        alias: [属性值, 规格值]
         sync: true
 
-      - name: month
+  # 来源：shop.shops（商家名称只在 dim_merchant 存一份，避免两处同名列）
+  - name: dim_shop
+    role: dim
+    description: 店铺维度表，描述店铺所属商家、所在区域和店铺等级，用于店铺维度的经营分析。要商家名称请 join dim_merchant。
+    columns:
+      - name: shop_id
+        role: primary_key
+        description: 店铺唯一标识。
+        alias: [店铺ID, 门店ID, 网点ID]
+        sync: false
+      - name: shop_name
         role: dimension
-        description: 月份。
-        alias: [月, 月份]
+        description: 店铺名称。
+        alias: [店铺名称, 门店名称, 店铺]
+        sync: true
+      - name: merchant_id
+        role: foreign_key
+        description: 所属商家标识，关联 dim_merchant。
+        alias: [商家ID, 商户ID]
+        sync: false
+      - name: region_id
+        role: foreign_key
+        description: 店铺所在地区标识，关联 dim_region。
+        alias: [地区ID, 区域ID]
+        sync: false
+      - name: shop_level
+        role: dimension
+        description: 店铺等级，S/A/B/C 四档。
+        alias: [店铺等级, 门店等级, 店铺级别]
+        sync: true
+      - name: shop_category
+        role: dimension
+        description: 店铺经营品类，如食品零售、数码专营、烘焙餐饮。
+        alias: [店铺品类, 经营品类, 店铺类型]
+        sync: true
+      - name: open_date
+        role: dimension
+        description: 店铺开业日期。
+        alias: [开业日期, 开店时间]
+        sync: false
+      - name: status
+        role: dimension
+        description: 店铺状态码：10 营业、20 停业。
+        alias: [店铺状态]
+        sync: true
+
+  # 来源：shop.merchants（证照号码与有效期属敏感字段，入库后按查询权限控制）
+  - name: dim_merchant
+    role: dim
+    description: 商家维度表，描述入驻商家的资质、证照与规模，用于商家维度的结算、合规与对比分析。
+    columns:
+      - name: merchant_id
+        role: primary_key
+        description: 商家唯一标识。
+        alias: [商家ID, 商户ID]
+        sync: false
+      - name: merchant_name
+        role: dimension
+        description: 商家名称。
+        alias: [商家名称, 商户名称]
+        sync: true
+      - name: qualification_type
+        role: dimension
+        description: 商家资质类型，如营业执照、食品经营许可证、品牌授权书。
+        alias: [资质类型, 证照类型]
+        sync: true
+      - name: qualification_no
+        role: dimension
+        description: 资质证照编号，敏感字段，按查询权限控制可见性。
+        alias: [证照编号, 许可证号, 营业执照号]
+        sync: false
+      - name: qualification_expire_date
+        role: dimension
+        description: 资质证照到期日期，用于证照过期预警。
+        alias: [证照到期日, 资质有效期]
+        sync: false
+      - name: registered_capital
+        role: measure
+        description: 注册资本金额。
+        alias: [注册资本]
+        sync: false
+      - name: status
+        role: dimension
+        description: 商家状态码：10 正常、20 冻结。
+        alias: [商家状态]
+        sync: true
+
+  # 来源：shop.addresses（详细地址属敏感字段，入库后按查询权限控制）
+  - name: dim_address
+    role: dim
+    description: 客户收货地址维度表，描述客户的收货地址与所属地区，用于按收货地址核查订单归属。
+    columns:
+      - name: address_id
+        role: primary_key
+        description: 地址唯一标识。
+        alias: [地址ID]
+        sync: false
+      - name: customer_id
+        role: foreign_key
+        description: 所属客户标识，关联 dim_customer。
+        alias: [客户ID, 用户ID]
+        sync: false
+      - name: region_id
+        role: foreign_key
+        description: 地址所属地区标识，关联 dim_region。
+        alias: [地区ID, 区域ID]
+        sync: false
+      - name: detail
+        role: dimension
+        description: 详细收货地址，敏感字段，按查询权限控制可见性。
+        alias: [详细地址, 收货地址, 地址]
+        sync: false
+      - name: is_default
+        role: dimension
+        description: 是否默认地址，1 为默认。
+        alias: [是否默认地址, 默认地址]
         sync: false
 
-      - name: day
+  # 来源：shop.contracts
+  - name: dim_contract
+    role: dim
+    description: 商家合同维度表，描述合作合同的佣金率、结算周期与费用约定，用于结算口径核查与合同到期分析。
+    columns:
+      - name: contract_id
+        role: primary_key
+        description: 合同唯一标识。
+        alias: [合同ID]
+        sync: false
+      - name: contract_no
         role: dimension
-        description: 日。
-        alias: [日, 天]
+        description: 合同编号。
+        alias: [合同编号, 合同号]
+        sync: true
+      - name: merchant_id
+        role: foreign_key
+        description: 签约商家标识，关联 dim_merchant。
+        alias: [商家ID, 商户ID]
+        sync: false
+      - name: contract_name
+        role: dimension
+        description: 合同名称。
+        alias: [合同名称]
+        sync: true
+      - name: commission_rate
+        role: measure
+        description: 合同约定的佣金费率。
+        alias: [佣金费率, 扣点, 抽成比例]
+        sync: false
+      - name: settlement_cycle
+        role: dimension
+        description: 结算周期，如 T+7、月结。
+        alias: [结算周期, 账期]
+        sync: true
+      - name: package_fee
+        role: measure
+        description: 合同约定的包装费标准。
+        alias: [包装费标准]
+        sync: false
+      - name: deposit_amount
+        role: measure
+        description: 合同保证金金额。
+        alias: [保证金]
+        sync: false
+      - name: start_date
+        role: dimension
+        description: 合同生效日期。
+        alias: [生效日期, 开始日期]
+        sync: false
+      - name: end_date
+        role: dimension
+        description: 合同到期日期，用于到期预警。
+        alias: [到期日期, 结束日期]
+        sync: false
+      - name: status
+        role: dimension
+        description: 合同状态码：10 生效中、20 已到期、30 已终止。
+        alias: [合同状态]
+        sync: true
+
+  # 来源：shop.campaign_coupons（活动与券的多对多关系 + 发放库存）
+  - name: dim_campaign_coupon
+    role: bridge
+    description: 活动与券的桥接表，一行一个活动挂一张券，同时记录发放库存和剩余库存，用于活动券库存与投放分析。
+    columns:
+      - name: campaign_coupon_id
+        role: primary_key
+        description: 活动券配置唯一标识。
+        alias: [活动券ID]
+        sync: false
+      - name: campaign_id
+        role: foreign_key
+        description: 活动标识，关联 dim_campaign。
+        alias: [活动ID]
+        sync: false
+      - name: coupon_id
+        role: foreign_key
+        description: 券标识，关联 dim_coupon。
+        alias: [券ID, 红包ID]
+        sync: false
+      - name: stock
+        role: measure
+        description: 该活动投放的券总量。
+        alias: [投放量, 发放总量, 券库存]
+        sync: false
+      - name: remain_stock
+        role: measure
+        description: 该活动券的剩余库存。
+        alias: [剩余库存, 库存余量, 剩余量]
         sync: false
 
+  # 来源：shop.merchant_campaigns
+  - name: dim_merchant_campaign
+    role: bridge
+    description: 商家与活动的桥接表，一行一个商家报名一场活动，记录报名时间和参与状态，用于活动参与商家分析。
+    columns:
+      - name: merchant_campaign_id
+        role: primary_key
+        description: 报名记录唯一标识。
+        alias: [报名ID]
+        sync: false
+      - name: merchant_id
+        role: foreign_key
+        description: 商家标识，关联 dim_merchant。
+        alias: [商家ID, 商户ID]
+        sync: false
+      - name: campaign_id
+        role: foreign_key
+        description: 活动标识，关联 dim_campaign。
+        alias: [活动ID]
+        sync: false
+      - name: join_time
+        role: dimension
+        description: 商家报名参加活动的时间。
+        alias: [报名时间, 参加时间]
+        sync: false
+      - name: status
+        role: dimension
+        description: 报名状态码：10 待审核、20 已通过、30 已拒绝。
+        alias: [参与状态]
+        sync: true
+
+  # 来源：shop.coupons
+  - name: dim_coupon
+    role: dim
+    description: 优惠券与红包维度表，描述券的类型、面额、门槛和有效期，用于券效果分析。
+    columns:
+      - name: coupon_id
+        role: primary_key
+        description: 券唯一标识。
+        alias: [券ID, 红包ID, 优惠券ID]
+        sync: false
+      - name: coupon_name
+        role: dimension
+        description: 券名称。
+        alias: [券名称, 红包名称, 优惠券名称]
+        sync: true
+      - name: coupon_type
+        role: dimension
+        description: 券类型，取值 NORMAL（红包，如新人无门槛红包、满减红包）、CASH_COUPON（优惠券，如满减券、折扣券）、PHYSICAL_CARD（实体礼品卡）。用户说「红包」时对应 NORMAL，说「优惠券/折扣券」时对应 CASH_COUPON。
+        alias: [券类型, 红包类型, 优惠券类型]
+        sync: true
+      - name: discount_type
+        role: dimension
+        description: 优惠方式，CASH 为满减、DISCOUNT 为折扣。
+        alias: [优惠方式, 折扣方式]
+        sync: true
+      - name: face_value
+        role: measure
+        description: 券面额，满减型券的抵扣上限。
+        alias: [面额, 券金额, 红包金额]
+        sync: false
+      - name: discount_rate
+        role: measure
+        description: 折扣率，折扣型券使用，如 0.9 表示九折。
+        alias: [折扣率, 折扣]
+        sync: false
+      - name: threshold_amount
+        role: measure
+        description: 使用门槛金额，订单需满多少才可用，0 表示无门槛。
+        alias: [使用门槛, 满减门槛, 起用金额]
+        sync: false
+      - name: per_user_limit
+        role: measure
+        description: 每人限领张数。
+        alias: [限领张数, 每人限领]
+        sync: false
+      - name: status
+        role: dimension
+        description: 券状态码：10 启用、20 停用。
+        alias: [券状态, 红包状态]
+        sync: true
+      - name: valid_from
+        role: dimension
+        description: 券生效日期。
+        alias: [生效日期, 开始日期]
+        sync: false
+      - name: valid_to
+        role: dimension
+        description: 券失效日期。
+        alias: [失效日期, 结束日期, 过期时间]
+        sync: false
+
+  # 来源：shop.campaigns（活动与券的关系见 fact_user_coupon.campaign_id）
+  - name: dim_campaign
+    role: dim
+    description: 营销活动维度表，描述活动类型、周期和预算，用于活动效果复盘。
+    columns:
+      - name: campaign_id
+        role: primary_key
+        description: 活动唯一标识。
+        alias: [活动ID, 营销活动ID]
+        sync: false
+      - name: campaign_title
+        role: dimension
+        description: 活动名称。
+        alias: [活动名称, 活动标题]
+        sync: true
+      - name: campaign_type
+        role: dimension
+        description: 活动类型，PLATFORM 为平台活动、NEW_CUSTOMER 为新客活动、AGGREGATE 为聚合活动。
+        alias: [活动类型, 活动玩法]
+        sync: true
+      - name: start_date
+        role: dimension
+        description: 活动开始日期。
+        alias: [活动开始时间, 活动起始日]
+        sync: false
+      - name: end_date
+        role: dimension
+        description: 活动结束日期。
+        alias: [活动结束时间, 活动截止日]
+        sync: false
+      - name: status
+        role: dimension
+        description: 活动状态码：10 未开始、20 进行中、30 已结束。
+        alias: [活动状态]
+        sync: true
+      - name: budget
+        role: measure
+        description: 活动预算金额。
+        alias: [活动预算, 预算]
+        sync: false
+
+  # ==========================================================
+  # 事实
+  # ==========================================================
+
+  # 来源：shop.orders + order_items（行粒度，主键 order_id + product_id）
   - name: fact_order
     role: fact
-    description: 订单事实表，记录订单数量和金额等核心指标。
+    description: 订单商品明细事实表，一行对应一个订单里的一个商品。只含已成交且未退款的订单（状态码 >= 20 且未退款），退款订单单独在 fact_refund，所以 GMV 等金额指标直接 SUM 即可，不会重复计入退款单。
     columns:
       - name: order_id
         role: primary_key
-        description: 订单唯一标识。
-        alias: [订单ID]
+        description: 订单号。与 product_id 组成联合主键，一单多品会对应多行，统计订单数要 count(distinct order_id)。
+        alias: [订单ID, 订单号]
         sync: false
-
-      - name: customer_id
-        role: foreign_key
-        description: 关联客户维度的外键。
-        alias: [客户ID, 用户ID]
-        sync: false
-
       - name: product_id
         role: foreign_key
-        description: 关联商品维度的外键。
+        description: 商品标识，联合主键成员，关联 dim_product。
         alias: [商品ID, 产品ID]
         sync: false
-
+      - name: customer_id
+        role: foreign_key
+        description: 下单客户标识，关联 dim_customer。
+        alias: [客户ID, 用户ID]
+        sync: false
       - name: date_id
         role: foreign_key
-        description: 关联时间维度的外键。
-        alias: [日期, 下单日期]
+        description: 下单日期，关联 dim_date。
+        alias: [下单日期, 日期]
         sync: false
-
       - name: region_id
         role: foreign_key
-        description: 关联地区维度的外键。
+        description: 下单时的收货地区标识，关联 dim_region。
         alias: [地区ID, 区域ID]
         sync: false
-
+      - name: shop_id
+        role: foreign_key
+        description: 成交店铺标识，关联 dim_shop。
+        alias: [店铺ID, 门店ID]
+        sync: false
+      - name: merchant_id
+        role: foreign_key
+        description: 成交商家标识，关联 dim_merchant。
+        alias: [商家ID, 商户ID]
+        sync: false
+      - name: order_status
+        role: dimension
+        description: 订单状态码：10 待支付、20 已支付、30 已签收、40 已完成。本表只含 20 及以上且未退款的订单。
+        alias: [订单状态, 订单当前状态]
+        sync: true
       - name: order_quantity
         role: measure
-        description: 订单中商品的购买数量。
-        alias: [销量, 购买数量, 件数]
+        description: 该商品的购买数量，即销量件数。
+        alias: [销量, 购买数量, 件数, 商品数量]
         sync: false
-
       - name: order_amount
         role: measure
-        description: 订单金额。
-        alias: [销售额, 订单金额, 收入]
+        description: 该商品行的成交金额（单价 × 数量），求和即 GMV。
+        alias: [销售额, 成交金额, 商品金额, 行金额]
         sync: false
+
+  # 来源：shop.orders + payments（订单粒度，一行一单）
+  - name: fact_order_pay
+    role: fact
+    description: 订单支付事实表，一行一个订单，存放优惠、运费、实付等订单级金额和支付方式。订单级金额不能放进明细事实，否则一单多品会重复计数。只含已成交且未退款的订单，订单集合与 fact_order 完全一致。
+    columns:
+      - name: order_id
+        role: primary_key
+        description: 订单号，一行一单。
+        alias: [订单ID, 订单号]
+        sync: false
+      - name: customer_id
+        role: foreign_key
+        description: 下单客户标识，关联 dim_customer。
+        alias: [客户ID, 用户ID]
+        sync: false
+      - name: date_id
+        role: foreign_key
+        description: 下单日期，关联 dim_date。
+        alias: [下单日期, 日期]
+        sync: false
+      - name: region_id
+        role: foreign_key
+        description: 收货地区标识，关联 dim_region。
+        alias: [地区ID, 区域ID]
+        sync: false
+      - name: shop_id
+        role: foreign_key
+        description: 下单店铺标识，关联 dim_shop。
+        alias: [店铺ID, 门店ID]
+        sync: false
+      - name: merchant_id
+        role: foreign_key
+        description: 下单商家标识，关联 dim_merchant。
+        alias: [商家ID, 商户ID]
+        sync: false
+      - name: pay_method
+        role: dimension
+        description: 支付方式，如微信支付、支付宝、银行卡。一笔订单只对应一笔支付，无需去重汇总。
+        alias: [支付方式, 付款方式, 支付渠道]
+        sync: true
+      - name: order_status
+        role: dimension
+        description: 订单状态码：20 已支付、30 已签收、40 已完成，低值状态已在上游过滤。
+        alias: [订单状态]
+        sync: true
+      - name: goods_amount
+        role: measure
+        description: 商品金额，优惠前的商品总价。
+        alias: [商品总价, 商品金额]
+        sync: false
+      - name: discount_amount
+        role: measure
+        description: 订单优惠金额，包含平台红包、商家券等各类抵扣。
+        alias: [优惠金额, 优惠总额, 让利金额, 折扣金额]
+        sync: false
+      - name: package_fee
+        role: measure
+        description: 订单包装费或配送费。
+        alias: [包装费, 配送费, 运费]
+        sync: false
+      - name: pay_amount
+        role: measure
+        description: 实付金额，等于商品金额减优惠加包装费。
+        alias: [实付金额, 支付金额, 成交金额, 实收金额]
+        sync: false
+
+  # 来源：shop.order_refunds（退款单粒度；表上没有商品维度，故不拆到行）
+  - name: fact_refund
+    role: fact
+    description: 退款事实表，一行一笔退款单，用于退款金额、退款率与退款原因分析。
+    columns:
+      - name: refund_id
+        role: primary_key
+        description: 退款单唯一标识。
+        alias: [退款ID, 退款单号]
+        sync: false
+      - name: order_id
+        role: foreign_key
+        description: 关联的原订单号，可回连 fact_order 或 fact_order_pay。
+        alias: [订单ID, 原订单号]
+        sync: false
+      - name: customer_id
+        role: foreign_key
+        description: 申请退款的客户标识，关联 dim_customer。
+        alias: [客户ID, 用户ID]
+        sync: false
+      - name: shop_id
+        role: foreign_key
+        description: 退款所属店铺标识，关联 dim_shop。
+        alias: [店铺ID, 门店ID]
+        sync: false
+      - name: merchant_id
+        role: foreign_key
+        description: 退款所属商家标识，关联 dim_merchant。
+        alias: [商家ID, 商户ID]
+        sync: false
+      - name: date_id
+        role: foreign_key
+        description: 退款申请日期，关联 dim_date。
+        alias: [申请日期, 退款日期]
+        sync: false
+      - name: refund_type
+        role: dimension
+        description: 退款类型，REFUND_ONLY 仅退款、RETURN_REFUND 退货退款。
+        alias: [退款类型, 售后类型]
+        sync: true
+      - name: refund_status
+        role: dimension
+        description: 退款单状态码：10 处理中、20 已退款、30 已拒绝。
+        alias: [退款单状态, 售后状态]
+        sync: true
+      - name: refund_reason
+        role: dimension
+        description: 退款原因，用户填写或系统归类。
+        alias: [退款原因, 售后原因]
+        sync: true
+      - name: refund_amount
+        role: measure
+        description: 退款金额。
+        alias: [退款金额, 退货金额, 售后金额]
+        sync: false
+
+  # 来源：shop.user_coupons + order_coupons（用户券粒度，含未核销的券）
+  - name: fact_user_coupon
+    role: fact
+    description: 用户券事实表，一行一张用户领到的券，同时覆盖领取与核销，用于领券量、核销率、券抵扣金额和活动发券效果分析。
+    columns:
+      - name: user_coupon_id
+        role: primary_key
+        description: 用户券唯一标识，一张券一行。
+        alias: [用户券ID, 领券记录ID]
+        sync: false
+      - name: coupon_id
+        role: foreign_key
+        description: 券标识，关联 dim_coupon。
+        alias: [券ID, 红包ID]
+        sync: false
+      - name: customer_id
+        role: foreign_key
+        description: 领券客户标识，关联 dim_customer。
+        alias: [客户ID, 用户ID]
+        sync: false
+      - name: campaign_id
+        role: foreign_key
+        description: 券所属活动标识，关联 dim_campaign。
+        alias: [活动ID]
+        sync: false
+      - name: order_id
+        role: foreign_key
+        description: 核销时使用的订单号，未使用时为空。
+        alias: [核销订单号, 使用订单ID]
+        sync: false
+      - name: date_id
+        role: foreign_key
+        description: 领取日期，关联 dim_date。
+        alias: [领取日期, 领券日期]
+        sync: false
+      - name: coupon_status
+        role: dimension
+        description: 券状态码：10 已领取、20 已使用、30 已过期、40 已退回。
+        alias: [券状态, 使用状态]
+        sync: true
+      - name: used_flag
+        role: measure
+        description: 是否已核销，已用为 1、未用为 0，求和得核销张数，求平均得核销率。
+        alias: [核销标志, 是否使用]
+        sync: false
+      - name: discount_amount
+        role: measure
+        description: 核销时实际抵扣金额，未使用时为 0。
+        alias: [抵扣金额, 券优惠金额, 红包抵扣]
+        sync: false
+
+  # 来源：shop.reconciliations（明细 fee 项已合并为列，reconciliation_details 作凭证不入数仓）
+  - name: fact_reconciliation
+    role: fact
+    description: 商家对账事实表，一行一个商家店铺在一个对账周期的结算结果，包含佣金、补贴、毛利与应结金额。
+    columns:
+      - name: recon_id
+        role: primary_key
+        description: 对账单唯一标识。
+        alias: [对账ID, 账单ID, 结算单号]
+        sync: false
+      - name: merchant_id
+        role: foreign_key
+        description: 商家标识，关联 dim_merchant。
+        alias: [商家ID, 商户ID]
+        sync: false
+      - name: shop_id
+        role: foreign_key
+        description: 店铺标识，关联 dim_shop。
+        alias: [店铺ID, 门店ID]
+        sync: false
+      - name: date_id
+        role: foreign_key
+        description: 对账日期，关联 dim_date。
+        alias: [对账日期, 出账日期]
+        sync: false
+      - name: order_count
+        role: measure
+        description: 对账周期内的订单数。
+        alias: [订单数, 对账单数]
+        sync: false
+      - name: gmv
+        role: measure
+        description: 对账周期内的成交金额。
+        alias: [对账GMV, 结算GMV]
+        sync: false
+      - name: refund_amount
+        role: measure
+        description: 对账周期内的退款金额。
+        alias: [对账退款金额]
+        sync: false
+      - name: package_fee
+        role: measure
+        description: 对账周期内的包装费收入。
+        alias: [包装费收入, 配送费收入]
+        sync: false
+      - name: subsidy_amount
+        role: measure
+        description: 平台红包补贴金额，由平台承担，只影响平台毛利，不进商家结算。
+        alias: [平台补贴, 红包补贴]
+        sync: false
+      - name: commission_rate
+        role: measure
+        description: 该周期的佣金费率，来自合同约定。
+        alias: [佣金费率, 抽成比例, 扣点]
+        sync: false
+      - name: platform_income
+        role: measure
+        description: 平台佣金收入。
+        alias: [平台收入, 佣金收入, 平台佣金]
+        sync: false
+      - name: merchant_income
+        role: measure
+        description: 商家应得收入，结算前的商家侧收入。
+        alias: [商家收入, 商家应得]
+        sync: false
+      - name: gross_profit
+        role: measure
+        description: 平台毛利，等于佣金收入加包装费减补贴。
+        alias: [平台毛利, 毛利]
+        sync: false
+      - name: settle_amount
+        role: measure
+        description: 最终应结算给商家的金额。
+        alias: [应结金额, 结算金额, 打款金额]
+        sync: false
+      - name: status
+        role: dimension
+        description: 对账状态码：10 待确认、20 已确认、30 已结算。
+        alias: [对账状态, 结算状态]
+        sync: true
+
+  # 来源：shop.reconciliation_details（费用构成明细，一行一个费用项）
+  - name: fact_reconciliation_detail
+    role: fact
+    description: 对账费用明细事实表，一行一个费用项，用于查看某张对账单的佣金、货款、包装费、退款分别是多少，汇总后与 fact_reconciliation 的对应列一致。
+    columns:
+      - name: detail_id
+        role: primary_key
+        description: 明细唯一标识。
+        alias: [明细ID]
+        sync: false
+      - name: recon_id
+        role: foreign_key
+        description: 所属对账单标识，关联 fact_reconciliation。
+        alias: [对账ID, 账单ID]
+        sync: false
+      - name: fee_type
+        role: dimension
+        description: 费用类型，COMMISSION 佣金、GOODS 货款、PACKAGE 包装费、REFUND 退款。
+        alias: [费用类型, 费用项, 费用科目]
+        sync: true
+      - name: amount
+        role: measure
+        description: 该费用项的金额。
+        alias: [费用金额, 明细金额]
+        sync: false
+      - name: remark
+        role: dimension
+        description: 费用项备注说明。
+        alias: [备注]
+        sync: false
+
+  # 来源：shop.order_reviews（评论内容为长文本，只保留评分等可聚合字段）
+  - name: fact_review
+    role: fact
+    description: 商品评价事实表，一行一条评价，用于评分均值、评价量和差评分析。
+    columns:
+      - name: review_id
+        role: primary_key
+        description: 评价唯一标识。
+        alias: [评价ID, 评论ID]
+        sync: false
+      - name: order_id
+        role: foreign_key
+        description: 关联订单号。
+        alias: [订单ID, 订单号]
+        sync: false
+      - name: customer_id
+        role: foreign_key
+        description: 评价客户标识，关联 dim_customer。
+        alias: [客户ID, 用户ID]
+        sync: false
+      - name: product_id
+        role: foreign_key
+        description: 被评价商品标识，关联 dim_product。
+        alias: [商品ID, 产品ID]
+        sync: false
+      - name: date_id
+        role: foreign_key
+        description: 评价日期，关联 dim_date。
+        alias: [评价日期, 评论时间]
+        sync: false
+      - name: star_rating
+        role: measure
+        description: 评分星级，1 到 5 分，取平均得平均评分。
+        alias: [评分, 星级, 打分]
+        sync: false
+      - name: is_anonymous
+        role: dimension
+        description: 是否匿名评价。
+        alias: [是否匿名]
+        sync: false
+      - name: has_reply
+        role: dimension
+        description: 商家是否已回复该评价。
+        alias: [是否回复, 已回复]
+        sync: true
 
 metrics:
   - name: GMV
-    description: 全称Gross Merchandise Value，表示所有订单的成交金额总和。
+    description: 全称 Gross Merchandise Value，商品成交金额总和，按 fact_order.order_amount 汇总，不含优惠扣减。事实表只含已成交且未退款的订单，直接 sum 即为不含退款的净成交额。
     relevant_columns:
       - fact_order.order_amount
-    alias: [成交总额, 订单总额]
-  - name: AOV
-    description: 全称Average Order Value，表示所有订单的成交金额平均值。
+    alias: [成交总额, 成交金额, 销售额, 交易额]
+
+  - name: 销量
+    description: 商品销售件数总和，按 fact_order.order_quantity 汇总。
     relevant_columns:
       - fact_order.order_quantity
-    alias: [平均单价, 平均订单金额]
+    alias: [销售件数, 商品销量, 卖了多少件]
+
+  - name: 订单数
+    description: 去重后的订单数量，fact_order 是明细粒度，必须 count(distinct order_id)，直接 count 会重复计算多品订单。
+    relevant_columns:
+      - fact_order.order_id
+    alias: [下单量, 订单量, 单量]
+
+  - name: 实付金额
+    description: 用户实际支付金额总和，按订单粒度事实 fact_order_pay.pay_amount 汇总。
+    relevant_columns:
+      - fact_order_pay.pay_amount
+    alias: [支付金额, 实收金额, 实际支付]
+
+  - name: 优惠金额
+    description: 各类优惠抵扣总额，含平台红包与商家券。
+    relevant_columns:
+      - fact_order_pay.discount_amount
+    alias: [优惠总额, 让利金额, 折扣金额]
+
+  - name: AOV
+    description: 全称 Average Order Value，客单价，等于实付金额合计除以去重订单数。
+    relevant_columns:
+      - fact_order_pay.pay_amount
+      - fact_order_pay.order_id
+    alias: [客单价, 平均订单金额, 平均单价]
+
+  - name: 退款金额
+    description: 退款单金额合计，按 fact_refund.refund_amount 汇总。
+    relevant_columns:
+      - fact_refund.refund_amount
+    alias: [退货金额, 售后金额, 退款总额]
+
+  - name: 退款率
+    description: 退款金额占 GMV 的比例，用于衡量售后水平。注意分母 GMV 已排除退款订单，比率会略偏高。
+    relevant_columns:
+      - fact_refund.refund_amount
+      - fact_order.order_amount
+    alias: [退货率, 售后率]
+
+  - name: 券核销率
+    description: 已核销券数占领取券数的比例，按 fact_user_coupon.used_flag 求平均。
+    relevant_columns:
+      - fact_user_coupon.used_flag
+    alias: [核销率, 用券率, 红包核销率]
+
+  - name: 券抵扣金额
+    description: 优惠券与红包实际抵扣金额合计，反映营销让利规模。
+    relevant_columns:
+      - fact_user_coupon.discount_amount
+    alias: [红包抵扣, 优惠券抵扣, 券优惠金额]
+
+  - name: 平台佣金收入
+    description: 平台从商家抽取的佣金合计，按对账事实汇总。
+    relevant_columns:
+      - fact_reconciliation.platform_income
+    alias: [佣金收入, 平台收入, 抽成收入]
+
+  - name: 商家结算金额
+    description: 应付给商家的结算金额合计。
+    relevant_columns:
+      - fact_reconciliation.settle_amount
+    alias: [应结金额, 结算额, 打款金额]
+
+  - name: 平台毛利
+    description: 平台毛利，等于佣金收入加包装费减平台补贴，按对账事实汇总。
+    relevant_columns:
+      - fact_reconciliation.gross_profit
+    alias: [毛利, 平台利润]
+
+  - name: 平均评分
+    description: 商品评价的平均星级，1 到 5 分。
+    relevant_columns:
+      - fact_review.star_rating
+    alias: [平均星级, 评分均值, 好评度]
+
+  - name: 下单客户数
+    description: 去重后的下单客户数，按订单粒度事实统计，用于用户规模分析。
+    relevant_columns:
+      - fact_order_pay.customer_id
+    alias: [购买用户数, 下单人数, 成交客户数, 活跃买家数]
+
+  - name: 件单价
+    description: 每件商品的成交均价，等于 GMV 除以销量。
+    relevant_columns:
+      - fact_order.order_amount
+      - fact_order.order_quantity
+    alias: [商品均价, 单件价格, 平均件单价]
+
+  - name: 连带率
+    description: 平均每单购买的商品件数，等于销量除以订单数，用于衡量凑单与组合销售效果。
+    relevant_columns:
+      - fact_order.order_quantity
+      - fact_order_pay.order_id
+    alias: [每单件数, 人均件数, 单均件数]
+
+  - name: 复购率
+    description: 统计周期内下单两次及以上的客户数占下单客户数的比例，需要按 customer_id 分组统计订单次数后再相除。
+    relevant_columns:
+      - fact_order.customer_id
+      - fact_order.order_id
+    alias: [回购率, 复购客户占比]
+
+  - name: 退款订单数
+    description: 发生过退款的去重订单数，按退款事实的 order_id 去重统计，不要直接 count 退款单。
+    relevant_columns:
+      - fact_refund.order_id
+    alias: [退货订单数, 售后订单数]
+
+  - name: 券领取数
+    description: 用户领取的券张数，按用户券事实计数，包含未使用的券。
+    relevant_columns:
+      - fact_user_coupon.user_coupon_id
+    alias: [领券量, 发券量, 红包领取数]
+
+  - name: 券核销数
+    description: 实际被使用的券张数，按 used_flag 求和。
+    relevant_columns:
+      - fact_user_coupon.used_flag
+    alias: [用券量, 核销量, 红包使用数]
+
+  - name: 活动 ROI
+    description: 活动带来的成交金额除以券抵扣金额，衡量每让利一元换回多少交易额，需按 campaign_id 圈定活动范围内的订单。
+    relevant_columns:
+      - fact_order.order_amount
+      - fact_user_coupon.discount_amount
+      - fact_user_coupon.campaign_id
+    alias: [活动投产比, 营销ROI, 券ROI]
+
+  - name: 毛利率
+    description: 平台毛利占对账 GMV 的比例，按对账事实计算，与商品成本无关。
+    relevant_columns:
+      - fact_reconciliation.gross_profit
+      - fact_reconciliation.gmv
+    alias: [平台毛利率, 毛利占比]
+
+  - name: 补贴率
+    description: 平台红包补贴金额占对账 GMV 的比例，用于衡量平台让利力度。
+    relevant_columns:
+      - fact_reconciliation.subsidy_amount
+      - fact_reconciliation.gmv
+    alias: [补贴占比, 红包补贴率, 补贴力度]
+
+  - name: 差评率
+    description: 评分小于等于 2 星的评价数占总评价数的比例。
+    relevant_columns:
+      - fact_review.star_rating
+    alias: [低分率, 差评占比, 负向评价率]
+
+  - name: 活动券剩余库存
+    description: 活动投放券尚未被领完的库存量，按活动券桥接表的 remain_stock 求和。
+    relevant_columns:
+      - dim_campaign_coupon.remain_stock
+    alias: [剩余库存, 券库存余量, 库存剩余]

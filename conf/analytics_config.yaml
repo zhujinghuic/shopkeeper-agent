@@ -1,0 +1,125 @@
+# 分析链路的口径配置
+#
+# 这里只放「声明」，不放逻辑：事实表能关联哪些维度、指标怎么聚合。
+# 代码侧（app/analytics/registry.py）负责加载、类型校验、引用完整性检查，
+# 启动时校验不过就直接报错，不会带着错口径跑起来。
+#
+# 加一张可分析的事实表 = 在 facts 里加一段；加一个指标 = 在 metrics 里加一段。
+# 改完跑 `python -m app.analytics.registry` 自检。
+#
+# 约定：
+#   - 日期键全数仓统一叫 date_id（int 型 yyyymmdd），不写就默认用它；
+#   - 表别名不写默认 f，聚合表达式里统一用 f.xxx；
+#   - 维度一律 LEFT JOIN，INNER JOIN 会静默丢行导致合计对不上业务库；
+#   - tpl 必须含 {cond} 占位符，日期条件由代码填进去；
+#   - join 片段里的库名写 {db}，加载时从 app_config.db_dw.database 填入。
+
+facts:
+  fact_order:
+    base_joins:
+      - "LEFT JOIN {db}.dim_shop s ON s.shop_id = f.shop_id"
+      - "LEFT JOIN {db}.dim_region r ON r.region_id = s.region_id"
+      - "LEFT JOIN {db}.dim_product p ON p.product_id = f.product_id"
+      - "LEFT JOIN {db}.dim_customer c ON c.customer_id = f.customer_id"
+    dims:
+      region: r.region_name
+      province: r.province
+      category: p.category
+      brand: p.brand
+      shop_level: s.shop_level
+      merchant: f.merchant_id
+      member_level: c.member_level
+      month: "CONCAT(LEFT(f.date_id, 4), '-', SUBSTR(f.date_id, 5, 2))"
+
+  fact_order_pay:
+    base_joins:
+      - "LEFT JOIN {db}.dim_shop s ON s.shop_id = f.shop_id"
+      - "LEFT JOIN {db}.dim_region r ON r.region_id = s.region_id"
+    dims:
+      region: r.region_name
+      province: r.province
+      shop_level: s.shop_level
+      merchant: f.merchant_id
+      month: "CONCAT(LEFT(f.date_id, 4), '-', SUBSTR(f.date_id, 5, 2))"
+
+  fact_refund:
+    base_joins:
+      - "LEFT JOIN {db}.dim_shop s ON s.shop_id = f.shop_id"
+      - "LEFT JOIN {db}.dim_region r ON r.region_id = s.region_id"
+      - "LEFT JOIN {db}.dim_customer c ON c.customer_id = f.customer_id"
+    dims:
+      region: r.region_name
+      province: r.province
+      shop_level: s.shop_level
+      merchant: f.merchant_id
+      member_level: c.member_level
+      month: "CONCAT(LEFT(f.date_id, 4), '-', SUBSTR(f.date_id, 5, 2))"
+
+  fact_reconciliation:
+    base_joins:
+      - "LEFT JOIN {db}.dim_shop s ON s.shop_id = f.shop_id"
+      - "LEFT JOIN {db}.dim_region r ON r.region_id = s.region_id"
+      - "LEFT JOIN {db}.dim_merchant m ON m.merchant_id = f.merchant_id"
+    dims:
+      region: r.region_name
+      province: r.province
+      shop_level: s.shop_level
+      merchant: f.merchant_id
+      month: "CONCAT(LEFT(f.date_id, 4), '-', SUBSTR(f.date_id, 5, 2))"
+
+metrics:
+  GMV:
+    fact: fact_order
+    tpl: "SUM(CASE WHEN {cond} THEN f.order_amount END)"
+    unit: 元
+    description: 商品成交金额总和，事实表只含已成交且未退款订单。
+
+  订单数:
+    fact: fact_order
+    tpl: "COUNT(DISTINCT CASE WHEN {cond} THEN f.order_id END)"
+    unit: 单
+    description: 去重订单数，明细粒度必须 distinct。
+
+  下单客户数:
+    fact: fact_order
+    tpl: "COUNT(DISTINCT CASE WHEN {cond} THEN f.customer_id END)"
+    unit: 人
+    description: 成交订单覆盖的去重客户数。
+
+  销量:
+    fact: fact_order
+    tpl: "SUM(CASE WHEN {cond} THEN f.order_quantity END)"
+    unit: 件
+    description: 成交商品件数。
+
+  平台毛利:
+    fact: fact_reconciliation
+    tpl: "SUM(CASE WHEN {cond} THEN f.gross_profit END)"
+    unit: 元
+    description: 佣金收入加包装费减平台补贴，按对账事实汇总。
+
+  平台佣金收入:
+    fact: fact_reconciliation
+    tpl: "SUM(CASE WHEN {cond} THEN f.platform_income END)"
+    unit: 元
+    description: 按对账事实汇总的平台佣金。
+
+  退款金额:
+    fact: fact_refund
+    tpl: "SUM(CASE WHEN {cond} THEN f.refund_amount END)"
+    unit: 元
+    description: 退款事实金额合计。
+
+  AOV:
+    fact: fact_order_pay
+    tpl: "SUM(CASE WHEN {cond} THEN f.pay_amount END) / NULLIF(COUNT(DISTINCT CASE WHEN {cond} THEN f.order_id END), 0)"
+    unit: 元/单
+    additive: false
+    description: 实付金额合计除以去重订单数，比率指标不可按维度相加。
+
+  毛利率:
+    fact: fact_reconciliation
+    tpl: "SUM(CASE WHEN {cond} THEN f.gross_profit END) / NULLIF(SUM(CASE WHEN {cond} THEN f.gmv END), 0)"
+    unit: "%"
+    additive: false
+    description: 平台毛利占对账 GMV 的比例，比率指标不可按维度相加。

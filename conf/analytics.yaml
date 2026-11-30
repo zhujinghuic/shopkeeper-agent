@@ -1,0 +1,24 @@
+# 复杂分析（Deep Agent 式）独立配置
+#
+# 这里只有预算与模型，没有开关：
+# 走不走分析由用户在前端「问数 / 分析」里选，/api/ask 收到 mode=analysis 才执行。
+# 整条链路与 app/agent 下的单链路问数完全解耦，删掉本文件服务照常启动。
+
+# 模型默认复用 conf/app_config.yaml 的 llm（同一套 key 与 base_url），
+# 这里留空表示不覆盖；需要单独换更贵的模型时再填模型名
+model_name: null
+
+# 单次分析的最大「思考-调用」轮数与工具调用总次数，两个都是硬上限，
+# 防止一条复杂问题把 token 打穿
+max_steps: 12
+max_tool_calls: 20
+
+# 每次 SQL 最多回给模型多少行：行数多不代表信息多，摘要优先
+max_rows: 50
+
+# 单条 SQL 的执行上限（秒），与单链路 run_sql 的默认值保持一致
+sql_timeout_seconds: 30
+
+# 中间产物（每条 SQL 的结果集）是否落盘，落盘目录用于事后复盘一次分析到底查了什么
+persist_artifacts: true
+artifact_dir: logs/analytics

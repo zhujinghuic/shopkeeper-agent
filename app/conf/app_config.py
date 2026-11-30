@@ -71,11 +71,14 @@ class EmbeddingConfig:
 
 @dataclass
 class ESConfig:
-    """Elasticsearch 配置"""
+    """Elasticsearch 配置
+
+    索引名不在配置里：字段取值索引固定叫 value_index，由
+    ValueESRepository.index_name 维护，避免配置和代码各写一份、对不上。
+    """
 
     host: str
     port: int
-    index_name: str
 
 
 @dataclass
@@ -94,6 +97,8 @@ class AppConfig:
     logging: LoggingConfig
     db_meta: DBConfig
     db_dw: DBConfig
+    # 会话记录库：与元数据分开，避免重建元数据时连带清掉聊天记录
+    db_chat: DBConfig
     qdrant: QdrantConfig
     embedding: EmbeddingConfig
     es: ESConfig

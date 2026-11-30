@@ -60,3 +60,10 @@ Thumbs.db
 
 # Local TEI embedding model files (large)
 docker/embedding/
+
+# 辅助开发Agent
+/.codebuddy
+/.workbuddy
+
+# 数据库备份
+/backups/

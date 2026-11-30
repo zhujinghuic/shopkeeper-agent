@@ -36,11 +36,28 @@ class ValueESRepository:
         self.client = client
 
     async def ensure_index(self):
-        """确保字段取值索引已经创建好"""
+        """确保字段取值索引已经创建好
+
+        当前全量构建走 recreate_index()，这里留给后续的增量同步场景：
+        只想补新增取值、不想整索引重建时用这个。
+        """
         if not await self.client.indices.exists(index=self.index_name):
             await self.client.indices.create(
                 index=self.index_name, mappings=self.index_mappings
             )
+
+    async def recreate_index(self):
+        """删掉旧索引并重建，供全量构建使用
+
+        文档 id 是 `column_id.value`，本身写入幂等，但源端删掉的值会一直残留：
+        某个地区改名后旧名字还留在索引里，值召回就会把已经不存在的地区带进上下文。
+        重建索引顺带解决这个问题，75 条文档的代价可以忽略。
+        """
+        if await self.client.indices.exists(index=self.index_name):
+            await self.client.indices.delete(index=self.index_name)
+        await self.client.indices.create(
+            index=self.index_name, mappings=self.index_mappings
+        )
 
     async def index(self, value_infos: list[ValueInfo], batch_size=20):
         """分批写入字段取值，避免一次 bulk 过大"""

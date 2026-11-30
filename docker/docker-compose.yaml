@@ -7,13 +7,17 @@ services:
       MYSQL_ROOT_PASSWORD: dili123
       MYSQL_USER: didilili
       MYSQL_PASSWORD: dili123
+      TZ: Asia/Shanghai
     ports:
       - "3307:3306"
     volumes:
       - mysql_data:/var/lib/mysql
       - ./mysql:/docker-entrypoint-initdb.d
+    # 容器默认是 UTC，不显式指定时区的话 CURRENT_TIMESTAMP 会比本地时间早 8 小时，
+    # 落在 chat_session / chat_turn / sql_audit 上就是前端展示时间不对
     command: --character-set-server=utf8mb4
       --collation-server=utf8mb4_general_ci
+      --default-time-zone=+08:00
 
   elasticsearch:
     build: ./elasticsearch
