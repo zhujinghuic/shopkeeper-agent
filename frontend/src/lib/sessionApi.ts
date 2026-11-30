@@ -3,6 +3,8 @@
  * 封装会话列表、历史详情和删除会话三个接口
  * 所有请求都带超时：后端没起来时不能一直转圈，要及时把失败暴露给页面
  */
+import type { AnalysisReport } from "../types/agent";
+
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL?.replace(/\/$/, "") ?? "";
 
 // 会话接口都是小数据量，10 秒还没响应基本就是服务不可用
@@ -18,6 +20,10 @@ export type SessionSummary = {
 export type SessionMessage = {
   role: "user" | "assistant";
   content: string;
+  /** query 回放成表格 / analysis 回放成报告卡片 */
+  mode?: "query" | "analysis";
+  /** 分析报告，只有 analysis 轮才有 */
+  analysis?: AnalysisReport | null;
   sql?: string | null;
   result?: unknown;
   row_count?: number | null;

@@ -4,6 +4,13 @@
  */
 export type ProgressStatus = "running" | "success" | "error";
 
+/**
+ * 提问模式，由用户在前端选择后原样传给后端
+ * query    单链路问数：一次 SQL，秒级返回
+ * analysis 多步分析：多次取数后给结论，通常 1~2 分钟
+ */
+export type AskMode = "query" | "analysis";
+
 export type ProgressEvent = {
   type: "progress";
   step: string;
@@ -48,6 +55,82 @@ export type RejectEvent = {
   reason: string;
 };
 
+/* ---------------- 以下为复杂分析链路（/api/ask 分流后）的事件 ---------------- */
+
+/** 模式事件：告诉前端这一轮走的是多步分析，附带轮数上限 */
+export type ModeEvent = {
+  type: "mode";
+  mode: "analysis";
+  max_steps: number;
+};
+
+/** 分析轮次事件：第 index 轮（不是具体环节名，分析链路的步骤由模型现场决定） */
+export type StepEvent = {
+  type: "step";
+  index: number;
+  max_steps: number;
+};
+
+/** 过程提示：预算不足、模型没调工具等运行时说明 */
+export type NoticeEvent = {
+  type: "notice";
+  message: string;
+};
+
+/** 工具调用事件：一次取数动作及其结果摘要 */
+export type ToolEvent = {
+  type: "tool";
+  name: string;
+  /** 后端压成一行短文本；旧版本回传的是对象，渲染前必须统一成字符串 */
+  args?: string | Record<string, unknown>;
+  ok: boolean;
+  summary: string;
+  artifact_id?: string;
+};
+
+/** 一条分析证据，artifact_id 能指回落盘的结果集 */
+export type AnalysisEvidence = {
+  finding: string;
+  artifact_id?: string;
+  tool?: string;
+  value?: string;
+};
+
+/** 一条归因主因 */
+export type AnalysisDriver = {
+  factor: string;
+  contribution?: string;
+  evidence_ref?: string;
+};
+
+/** 分析报告结构，与后端 submit_report 的入参一致 */
+export type AnalysisReport = {
+  conclusion: string;
+  /** 用户描述的现象是否被数据证实；为 false 时结论是「前提不成立」 */
+  premise_holds: boolean;
+  premise_note?: string;
+  evidence: AnalysisEvidence[];
+  drivers?: AnalysisDriver[];
+  suggestions?: string[];
+  caveats?: string[];
+};
+
+/** 报告事件：分析结束时的结构化结论 */
+export type ReportEvent = {
+  type: "report";
+  data: AnalysisReport;
+  steps: number;
+  tool_calls: number;
+};
+
+/** 结束事件 */
+export type DoneEvent = {
+  type: "done";
+  steps: number;
+  tool_calls: number;
+  report_ok: boolean;
+};
+
 export type AgentEvent =
   | ProgressEvent
   | ResultEvent
@@ -55,7 +138,13 @@ export type AgentEvent =
   | SessionEvent
   | RewriteEvent
   | ClarifyEvent
-  | RejectEvent;
+  | RejectEvent
+  | ModeEvent
+  | StepEvent
+  | NoticeEvent
+  | ToolEvent
+  | ReportEvent
+  | DoneEvent;
 
 export type StepState = {
   step: string;
@@ -80,4 +169,16 @@ export type ChatMessage = {
   clarify?: boolean;
   /** 这条助手消息是在说明请求超出只读范围 */
   rejected?: boolean;
+  /** 多步分析产出的结构化报告；有它时页面渲染报告卡片而不是纯文本 */
+  report?: AnalysisReport;
+  /** 分析过程中的工具调用轨迹，折叠展示，用来说明结论是怎么查出来的 */
+  trace?: AnalysisTraceItem[];
+};
+
+/** 工具调用轨迹的一条记录 */
+export type AnalysisTraceItem = {
+  name: string;
+  args?: string | Record<string, unknown>;
+  ok: boolean;
+  summary: string;
 };

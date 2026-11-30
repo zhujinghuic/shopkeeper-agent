@@ -38,6 +38,8 @@ CREATE TABLE chat_turn
     sql_text        TEXT COMMENT '本轮生成的SQL',
     row_count       INT COMMENT '结果行数',
     result          JSON COMMENT '结果集快照',
+    mode            VARCHAR(16) NOT NULL DEFAULT 'query' COMMENT '本轮模式：query 问数 / analysis 多步分析',
+    analysis        JSON COMMENT '分析报告：结论、主因、证据、建议、数据局限，只有 analysis 轮才有',
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     KEY idx_session_seq (session_id, seq)
 );

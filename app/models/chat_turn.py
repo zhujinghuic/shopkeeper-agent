@@ -44,6 +44,14 @@ class ChatTurnMySQL(Base):
     # 结果集快照：切回某个会话时要能重新把表格画出来，所以落一份（有上限）
     result: Mapped[list | None] = mapped_column(JSON, comment="结果集快照")
 
+    # 本轮走的模式：query 单链路问数 / analysis 多步分析。
+    # 回放时靠它决定渲染表格还是报告卡片，老数据默认为 query
+    mode: Mapped[str] = mapped_column(
+        String(16), server_default="query", comment="本轮模式：query 问数 / analysis 分析"
+    )
+    # 分析报告：结论、主因、证据、建议、数据局限，只有 analysis 轮才有
+    analysis: Mapped[dict | None] = mapped_column(JSON, comment="分析报告")
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), comment="创建时间"
     )

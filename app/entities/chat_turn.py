@@ -28,4 +28,10 @@ class ChatTurn:
     row_count: int | None = None
     # 结果集快照，切回历史会话时用来重绘表格
     result: list | None = None
+    # 本轮模式：query 单链路问数 / analysis 多步分析。
+    # 老数据没有这个字段，默认按 query 回放，行为完全不变
+    mode: str = "query"
+    # 多步分析的结构化报告（结论、主因、证据、建议、局限）。
+    # 单独一列而不是塞进 result：result 是前端画表格的契约，两者渲染方式不同
+    analysis: dict | None = None
     created_at: datetime | None = None

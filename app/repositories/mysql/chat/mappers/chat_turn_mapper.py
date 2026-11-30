@@ -25,6 +25,9 @@ class ChatTurnMapper:
             sql=model.sql,
             row_count=model.row_count,
             result=model.result or [],
+            # 老数据这两列是空的，按「单链路问数」回放
+            mode=model.mode or "query",
+            analysis=model.analysis,
             created_at=model.created_at,
         )
 
@@ -41,4 +44,6 @@ class ChatTurnMapper:
             sql=turn.sql,
             row_count=turn.row_count,
             result=turn.result,
+            mode=turn.mode,
+            analysis=turn.analysis,
         )

@@ -24,6 +24,10 @@ class SessionMessageSchema(BaseModel):
     role: str
     content: str
     # 只有助手消息才有下面这几个字段
+    # query 回放成表格 / analysis 回放成报告卡片，前端靠它分支
+    mode: str = "query"
+    # 分析报告：结论、主因、证据、建议、局限；只有 analysis 轮才有
+    analysis: dict | None = None
     sql: str | None = None
     result: list | None = None
     row_count: int | None = None

@@ -17,7 +17,7 @@ import {
   type SessionMessage,
   type SessionSummary,
 } from "./lib/sessionApi";
-import type { AgentEvent, ChatMessage, StepState } from "./types/agent";
+import type { AgentEvent, AskMode, ChatMessage, StepState } from "./types/agent";
 
 const examples = [
   "统计 2025 年第一季度各大区的 GMV，并按 GMV 从高到低排序",
@@ -26,18 +26,35 @@ const examples = [
   "按会员等级统计 2025 年第一季度的订单数和销售额",
 ];
 
+/** 分析模式给的是「要解释的现象」，跟问数示例不通用，否则用户点进去会被反问口径 */
+const analysisExamples = [
+  "分析为什么今年华东地区的利润不如去年，找出核心原因并给出改善建议",
+  "分析为什么今年华东地区和华北地区利润差距这么大，主要原因是什么",
+  "2026 年 1 月华北地区的 GMV 比 2025 年 1 月低，为什么",
+];
+
 function makeId() {
   return crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
 // 会话编号存在浏览器本地：刷新页面后仍能回到上次的会话
 const SESSION_KEY = "ask_session_id";
+// 提问模式也记住：大部分用户会固定用一种，每次重选很烦
+const MODE_KEY = "ask_mode";
 
 function readSessionId() {
   try {
     return localStorage.getItem(SESSION_KEY) || makeId();
   } catch {
     return makeId();
+  }
+}
+
+function readMode(): AskMode {
+  try {
+    return localStorage.getItem(MODE_KEY) === "analysis" ? "analysis" : "query";
+  } catch {
+    return "query";
   }
 }
 
@@ -63,6 +80,8 @@ function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     sql: message.sql ?? undefined,
     clarify: message.clarify ?? false,
     rejected: message.rejected ?? false,
+    // 分析轮没有表格，历史回放要还原成报告卡片而不是空表格
+    report: message.mode === "analysis" ? (message.analysis ?? undefined) : undefined,
   }));
 }
 
@@ -70,6 +89,7 @@ export default function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState("");
   const [sessionId, setSessionId] = useState<string>(readSessionId);
+  const [mode, setMode] = useState<AskMode>(readMode);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -88,6 +108,14 @@ export default function App() {
       // 隐私模式下写不了本地存储，忽略即可，本次会话仍然可用
     }
   }, [sessionId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(MODE_KEY, mode);
+    } catch {
+      // 同上，记不住就每次默认问数
+    }
+  }, [mode]);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({
@@ -189,7 +217,10 @@ export default function App() {
     const assistantMessage: ChatMessage = {
       id: assistantId,
       role: "assistant",
-      content: "正在理解你的问题…",
+      content:
+        mode === "analysis"
+          ? "正在确认问题前提，这一步通常要 1~2 分钟…"
+          : "正在理解你的问题…",
       createdAt: Date.now(),
       status: "streaming",
       steps: [],
@@ -201,9 +232,12 @@ export default function App() {
     setMessages((current) => [...current, userMessage, assistantMessage]);
 
     const onEvent = (event: AgentEvent) => {
-      // 会话编号由后端首轮下发，前端后续请求沿用它
+      // 会话编号由后端首轮下发，前端后续请求沿用它。
+      // 分析链路不做多轮记忆，这一项可能回传 null，不能让它把本地会话冲掉
       if (event.type === "session") {
-        setSessionId(event.session_id);
+        if (event.session_id) {
+          setSessionId(event.session_id);
+        }
         return;
       }
 
@@ -217,6 +251,50 @@ export default function App() {
               content: event.status === "running" ? `正在${event.step}…` : message.content,
               steps: upsertStep(message.steps, event),
             };
+          }
+
+          // 分析链路的轮次进度：步骤由模型现场决定，只能显示第几轮
+          if (event.type === "step") {
+            return {
+              ...message,
+              content: `正在分析，第 ${event.index}/${event.max_steps} 轮…`,
+            };
+          }
+
+          // 分析链路的一次取数动作：追加到轨迹里，最后折叠展示
+          if (event.type === "tool") {
+            const trace = [
+              ...(message.trace ?? []),
+              {
+                name: event.name,
+                args: event.args,
+                ok: event.ok,
+                summary: event.summary,
+              },
+            ];
+            return {
+              ...message,
+              trace,
+              content: event.ok ? `已取数：${event.name}` : `取数失败：${event.name}`,
+            };
+          }
+
+          if (event.type === "notice") {
+            return { ...message, content: event.message };
+          }
+
+          // 分析结束：结论进正文，结构化部分交给报告卡片渲染
+          if (event.type === "report") {
+            return {
+              ...message,
+              status: "done",
+              report: event.data,
+              content: event.data.conclusion,
+            };
+          }
+
+          if (event.type === "done") {
+            return { ...message, status: "done" };
           }
 
           if (event.type === "rewrite") {
@@ -257,18 +335,24 @@ export default function App() {
             };
           }
 
-          return {
-            ...message,
-            status: "error",
-            content: "这次查询没有成功。",
-            error: event.message,
-          };
+          // 只有显式的 error 事件才算失败：mode / summary 这类纯元信息直接忽略，
+          // 否则分析链路新加的事件会被兜底分支误判成「查询没成功」
+          if (event.type === "error") {
+            return {
+              ...message,
+              status: "error",
+              content: "这次查询没有成功。",
+              error: event.message,
+            };
+          }
+
+          return message;
         }),
       );
     };
 
     try {
-      await streamQuery(query, sessionId, { signal: controller.signal, onEvent });
+      await streamQuery(query, sessionId, mode, { signal: controller.signal, onEvent });
       setMessages((current) =>
         current.map((message) =>
           message.id === assistantId && message.status === "streaming"
@@ -387,8 +471,10 @@ export default function App() {
             value={draft}
             disabled={!canSubmit}
             isStreaming={isStreaming}
-            examples={examples}
+            examples={mode === "analysis" ? analysisExamples : examples}
+            mode={mode}
             onChange={setDraft}
+            onModeChange={setMode}
             onSubmit={() => startQuery()}
             onStop={stopQuery}
           />

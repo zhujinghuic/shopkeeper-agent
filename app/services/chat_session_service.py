@@ -62,7 +62,32 @@ class ChatSessionService:
 
     @staticmethod
     def _assistant_message(turn: ChatTurn) -> dict:
-        """助手消息按落库时的结果类型还原：拒绝 / 澄清 / 有数据 / 无数据 / 没结果"""
+        """助手消息按落库时的结果类型还原：分析报告 / 拒绝 / 澄清 / 有数据 / 无数据 / 没结果"""
+
+        # 分析轮：没有 SQL 和结果集，正文就是报告结论，结构化部分交给前端报告卡片。
+        # 失败的分析也要能回放，否则用户只记得「问过」却查不到任何痕迹
+        if (turn.mode or "query") == "analysis":
+            error = (turn.slots or {}).get("error") or ""
+            report = turn.analysis or None
+            if report:
+                content = str(report.get("conclusion") or "本次分析已完成。")
+            elif error:
+                content = f"本次分析未完成：{error}"
+            else:
+                content = "本次分析没有产出结论。"
+
+            return {
+                "role": "assistant",
+                "content": content,
+                "mode": "analysis",
+                "analysis": report,
+                "sql": None,
+                "result": None,
+                "row_count": None,
+                "clarify": False,
+                "rejected": False,
+                "created_at": turn.created_at,
+            }
 
         missing = (turn.slots or {}).get("missing") or []
         rejected = (turn.slots or {}).get("rejected") or ""
@@ -86,6 +111,7 @@ class ChatSessionService:
         return {
             "role": "assistant",
             "content": content,
+            "mode": "query",
             # 没有数据时不要回传空数组，否则前端会画出一个空表格
             "result": turn.result or None,
             "sql": turn.sql,

@@ -138,7 +138,8 @@
 ```text
 shopkeeper-agent/
 ├── app/
-│   ├── agent/            # LangGraph 图、状态、上下文和各类节点
+│   ├── agent/            # LangGraph 图、状态、上下文和各类节点（单链路问数）
+│   ├── analytics/        # 复杂分析链路：多步归因（可整体关闭，见 docs/analytics.md）
 │   ├── api/              # FastAPI 路由、依赖注入、生命周期和请求结构
 │   ├── clients/          # MySQL、Qdrant、Elasticsearch、Embedding 客户端管理
 │   ├── conf/             # 配置 dataclass 与配置加载工具
@@ -149,7 +150,7 @@ shopkeeper-agent/
 │   ├── repositories/     # MySQL、Qdrant、Elasticsearch 数据访问层
 │   ├── scripts/          # 元数据知识库构建脚本
 │   └── services/         # 元数据构建服务和问数查询服务
-├── conf/                 # app_config.yaml、meta_config.yaml
+├── conf/                 # app_config.yaml、analytics.yaml、meta_config.yaml
 ├── docker/               # Docker Compose、MySQL 初始化 SQL（shop/dw/meta/chat）、ES 插件、Embedding 目录
 ├── elt/                  # 数仓转换脚本：sql/*.sql 按编号执行，run_etl.py 是执行器
 ├── frontend/             # React + Vite + Tailwind CSS 前端项目

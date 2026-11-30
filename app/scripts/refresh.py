@@ -22,9 +22,9 @@ import argparse
 import asyncio
 from pathlib import Path
 
+from app.clients.mysql_client_manager import dw_mysql_client_manager
 from app.scripts.build_meta_knowledge import build
 from app.scripts.check_meta_config import check
-from app.clients.mysql_client_manager import dw_mysql_client_manager
 from elt.run_etl import run_all
 
 # 从 app/scripts/refresh.py 上两级回到项目根目录，默认配置直接在 conf 下
